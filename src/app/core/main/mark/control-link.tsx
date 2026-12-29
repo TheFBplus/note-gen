@@ -1,3 +1,4 @@
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { TooltipButton } from "@/components/tooltip-button"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -27,10 +28,10 @@ import { insertMark } from "@/db/marks"
 import useMarkStore from "@/stores/mark"
 import useTagStore from "@/stores/tag"
 import { Link, CircleX } from "lucide-react"
-import { useState, useEffect, useCallback } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import { v4 as uuidv4 } from 'uuid'
 import emitter from '@/lib/emitter'
-import { useIsMobile } from '@/hooks/use-mobile'
+import { useIsMobileApp } from '@/hooks/use-mobile'
 import { isMobileDevice as checkIsMobileDevice } from '@/lib/check'
 import { hasText, readText } from 'tauri-plugin-clipboard-api'
 import { Store } from '@tauri-apps/plugin-store'
@@ -48,14 +49,26 @@ import {
 
 type BrowserPageContent = { title: string; url: string; text: string; truncated: boolean }
 
-export function ControlLink({ pageUrl, browserTabId, browserToolbar = false }: { pageUrl?: string; browserTabId?: string; browserToolbar?: boolean } = {}) {
+// 检查是否是有效的 URL
+function isValidUrl(text: string): boolean {
+  if (!text || text.trim().length === 0) return false
+  const trimmed = text.trim()
+  // 支持带或不带协议的 URL
+  const urlPattern = /^https?:\/\/.+/i
+  const domainPattern = /^([a-z0-9]+(-[a-z0-9]+)*\.)+[a-z]{2,}/i
+  return urlPattern.test(trimmed) || domainPattern.test(trimmed)
+}
+
+export function ControlLink({ shortcut, pageUrl, browserTabId, browserToolbar = false }: { shortcut?: string; pageUrl?: string; browserTabId?: string; browserToolbar?: boolean } = {}) {
   const t = useTranslations();
   const [open, setOpen] = useState(false);
   const [url, setUrl] = useState('')
+  const urlInput = useRef<HTMLInputElement>(null)
+  const clipboardRequest = useRef(0)
   const [loading, setLoading] = useState(false)
   const [autoReadClipboard, setAutoReadClipboard] = useState(true)
-  const mobileViewport = useIsMobile()
-  const isMobile = !browserToolbar && (mobileViewport || checkIsMobileDevice())
+  const mobileApp = useIsMobileApp()
+  const isMobile = !browserToolbar && (mobileApp || checkIsMobileDevice())
   const completeRecord = useRecordCompletion()
 
   const { currentTagId, tags, fetchTags, initTags } = useTagStore()
@@ -80,50 +93,30 @@ export function ControlLink({ pageUrl, browserTabId, browserToolbar = false }: {
     loadSetting()
   }, [browserToolbar])
 
-  // 保存设置到 store
+  const checkClipboard = useCallback(async (enabled = autoReadClipboard) => {
+    const request = ++clipboardRequest.current
+    if (!enabled || url) return
+    try {
+      if (!await hasText()) return
+      const value = await readText()
+      if (value && isValidUrl(value) && request === clipboardRequest.current) {
+        setUrl(current => current || value.trim())
+      }
+    } catch {
+      // Clipboard access is optional.
+    }
+  }, [autoReadClipboard, url])
+
   const handleAutoReadChange = useCallback(async (checked: boolean) => {
     setAutoReadClipboard(checked)
+    void checkClipboard(checked)
     try {
       const store = await Store.load('store.json')
       await store.set('autoReadClipboard', checked)
-      // 如果勾选了 checkbox，立即读取剪贴板
-      if (checked) {
-        try {
-          const hasTextRes = await hasText()
-          if (hasTextRes) {
-            const clipboardText = await readText()
-            if (clipboardText && isValidUrl(clipboardText)) {
-              setUrl(clipboardText)
-            }
-          }
-        } catch {
-          // 忽略剪贴板读取错误
-        }
-      }
     } catch {
-      // 忽略保存错误
+      // Keep the in-memory preference.
     }
-  }, [])
-
-  // 检查剪贴板中的链接
-  const checkClipboard = useCallback(async () => {
-    // 只有启用自动读取时才检查剪贴板
-    if (!autoReadClipboard) {
-      return
-    }
-
-    try {
-      const hasTextRes = await hasText()
-      if (hasTextRes) {
-        const clipboardText = await readText()
-        if (clipboardText && isValidUrl(clipboardText)) {
-          setUrl(clipboardText)
-        }
-      }
-    } catch {
-      // 如果读取失败（比如在 Web 环境），静默忽略
-    }
-  }, [autoReadClipboard])
+  }, [checkClipboard])
 
   const prepareUrl = useCallback(async () => {
     if (browserToolbar) {
@@ -139,6 +132,7 @@ export function ControlLink({ pageUrl, browserTabId, browserToolbar = false }: {
   }, [prepareUrl])
 
   const handleOpenChange = useCallback(async (open: boolean) => {
+    if (!open) ++clipboardRequest.current
     setOpen(open)
     if (open) {
       await prepareUrl()
@@ -153,11 +147,10 @@ export function ControlLink({ pageUrl, browserTabId, browserToolbar = false }: {
     }
   }, [browserToolbar, handleOpen])
 
+  if (useInputsChanged([open]) && !open) setCreatingTag(false)
+
   useEffect(() => {
-    if (!open) {
-      setCreatingTag(false)
-      return
-    }
+    if (!open) return
 
     let cancelled = false
     const prepareTags = async () => {
@@ -182,23 +175,16 @@ export function ControlLink({ pageUrl, browserTabId, browserToolbar = false }: {
     }
   }, [fetchTags, initTags, open])
 
-  // 检查是否是有效的 URL
-  function isValidUrl(text: string): boolean {
-    if (!text || text.trim().length === 0) return false
-    const trimmed = text.trim()
-    // 支持带或不带协议的 URL
-    const urlPattern = /^https?:\/\/.+/i
-    const domainPattern = /^([a-z0-9]+(-[a-z0-9]+)*\.)+[a-z]{2,}/i
-    return urlPattern.test(trimmed) || domainPattern.test(trimmed)
-  }
-
   // 清空输入框
   function handleClear() {
+    ++clipboardRequest.current
     setUrl('')
+    urlInput.current?.focus({ preventScroll: true })
   }
 
   async function handleSuccess() {
-    if (!url || creatingTag) return
+    if (!url.trim() || creatingTag || loading) return
+    ++clipboardRequest.current
     let targetUrl = url.trim()
     if (!/^https?:\/\//i.test(targetUrl)) {
       targetUrl = `https://${targetUrl}`
@@ -265,6 +251,7 @@ export function ControlLink({ pageUrl, browserTabId, browserToolbar = false }: {
 
       if (page.status !== 'success' && !useBrowserContent) {
         toast({
+          mobile: true,
           title: t('record.mark.link.savedPartialTitle'),
           description: page.method === 'search'
             ? t('record.mark.link.savedFromSearch')
@@ -296,17 +283,21 @@ export function ControlLink({ pageUrl, browserTabId, browserToolbar = false }: {
       {isMobile ? (
         <Drawer open={open} onOpenChange={handleOpenChange}>
           <DrawerTrigger asChild>
-            <TooltipButton icon={<Link />} tooltipText={t('record.mark.type.link') || '链接'} />
+            <TooltipButton shortcut={shortcut} icon={<Link />} tooltipText={t('record.mark.type.link') || '链接'} />
           </DrawerTrigger>
-          <DrawerContent onEscapeKeyDown={event => { if (creatingTag) event.preventDefault() }}>
-            <DrawerHeader>
+          <DrawerContent onOpenAutoFocus={event => {
+            event.preventDefault()
+            urlInput.current?.focus({ preventScroll: true })
+          }} onEscapeKeyDown={event => { if (creatingTag) event.preventDefault() }}>
+            <DrawerHeader className="[.mobile-keyboard-open_&]:py-2">
               <DrawerTitle>{t('record.mark.link.title') || '链接记录'}</DrawerTitle>
-              <DrawerDescription>
+              <DrawerDescription className="[.mobile-keyboard-open_&]:sr-only">
                 {t('record.mark.link.description') || '输入网页链接，系统将自动爬取页面内容并保存'}
               </DrawerDescription>
             </DrawerHeader>
             <div className="space-y-4 px-4">
               <RecordSaveTarget
+                mobile
                 selectedTagId={selectedTagId}
                 tags={tags}
                 onTagChange={setSelectedTagId}
@@ -316,23 +307,38 @@ export function ControlLink({ pageUrl, browserTabId, browserToolbar = false }: {
               <div className="relative">
                 <Input
                   placeholder="https://example.com"
+                  ref={urlInput}
+                  aria-label={t('record.mark.detail.linkUrl')}
+                  enterKeyHint="done"
+                  onKeyDown={event => {
+                    if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                      event.preventDefault()
+                      event.currentTarget.blur()
+                    }
+                  }}
+                  inputMode="url"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
                   value={url}
-                  onChange={(e) => setUrl(e.target.value)}
+                  onChange={event => { ++clipboardRequest.current; setUrl(event.target.value) }}
                   disabled={loading}
                   className="pr-10"
                 />
                 {url && !loading && (
                   <button
+                    aria-label={t('search.clear')}
+                    onPointerDown={event => event.preventDefault()}
                     onClick={handleClear}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600 transition-colors"
+                    className="absolute right-0 grid place-items-center top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600 transition-colors"
                   >
                     <CircleX className="w-4 h-4" />
                   </button>
                 )}
               </div>
             </div>
-            <DrawerFooter className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2">
+            <DrawerFooter className="items-center justify-between gap-3 [.mobile-keyboard-open_&]:flex-row [.mobile-keyboard-open_&]:py-2">
+              <div className="flex min-w-0 items-center gap-2">
                 <Checkbox
                   id="auto-read-clipboard-mobile"
                   checked={autoReadClipboard}
@@ -346,16 +352,13 @@ export function ControlLink({ pageUrl, browserTabId, browserToolbar = false }: {
                   {t('record.mark.link.autoReadClipboard') || '自动读取剪贴板链接'}
                 </Label>
               </div>
-              <div className="flex items-center gap-4">
-                <p className="text-sm text-zinc-500">
-                  {loading ? '正在爬取页面内容...' : ''}
-                </p>
+              <div className="flex items-center gap-2">
                 <Button
                   type="submit"
                   onClick={handleSuccess}
-                  disabled={!url || loading || creatingTag}
+                  disabled={!url.trim() || loading || creatingTag || !tags.some(tag => tag.id === selectedTagId)}
                 >
-                  {loading ? '处理中...' : (t('record.mark.link.save') || '保存')}
+                  {loading ? t('common.saving') : t('record.mark.link.save')}
                 </Button>
               </div>
             </DrawerFooter>
@@ -383,7 +386,7 @@ export function ControlLink({ pageUrl, browserTabId, browserToolbar = false }: {
             </Tooltip>
           ) : (
             <DialogTrigger asChild>
-              <TooltipButton icon={<Link />} tooltipText={t('record.mark.type.link') || '链接'} />
+              <TooltipButton shortcut={shortcut} icon={<Link />} tooltipText={t('record.mark.type.link') || '链接'} />
             </DialogTrigger>
           )}
           <DialogContent onEscapeKeyDown={event => { if (creatingTag) event.preventDefault() }} className="min-w-full md:min-w-[500px]">
@@ -404,7 +407,7 @@ export function ControlLink({ pageUrl, browserTabId, browserToolbar = false }: {
               <Input
                 placeholder="https://example.com"
                 value={url}
-                onChange={(e) => setUrl(e.target.value)}
+                onChange={event => { ++clipboardRequest.current; setUrl(event.target.value) }}
                 disabled={loading}
                 className="pr-10"
               />

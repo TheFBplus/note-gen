@@ -1,26 +1,17 @@
-'use client'
-import { Toaster } from "@/components/ui/sonner"
-import "./globals.css";
-import 'react-photo-view/dist/react-photo-view.css';
-import { Suspense, useEffect } from "react";
-import { NextIntlProvider } from "@/components/providers/NextIntlProvider";
-import Script from "next/script";
-import { getSyncPushQueue } from "@/lib/sync/sync-push-queue";
-import { ConsoleFilter } from "@/components/console-filter";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { DeveloperModeController } from "@/components/developer-mode-controller";
-import { AppLockGate } from "@/components/app-lock-gate";
-import { CustomCssController } from "@/components/custom-css-controller";
+import type { Viewport } from 'next'
+import Script from 'next/script'
+import './globals.css'
+import 'react-photo-view/dist/react-photo-view.css'
+import { ClientProviders } from './client-providers'
 
-import { ExtensionMessagesProvider } from "@/extensions/locales/provider";
-import { CustomUpdateGuard } from "@/extensions/custom-updates/update-panel";
-
-function AppRuntime({ children }: { children: React.ReactNode }) {
-  useEffect(() => {
-    if (['/editor-window', '/quick-record', '/print', '/screenshot'].some(path => window.location.pathname.startsWith(path))) return
-    getSyncPushQueue()
-  }, [])
-  return <>{children}</>
+// Use the framework's single viewport tag so WKWebView retains viewport-fit on navigation.
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  minimumScale: 1,
+  maximumScale: 1,
+  userScalable: false,
+  viewportFit: 'cover',
 }
 
 export default function RootLayout({
@@ -32,11 +23,6 @@ export default function RootLayout({
     <>
       <html lang="en" suppressHydrationWarning>
         <head>
-          {/* 移动端视口设置 */}
-          <meta
-            name="viewport"
-            content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover"
-          />
           <meta name="mobile-web-app-capable" content="yes" />
           <meta name="apple-mobile-web-app-capable" content="yes" />
           <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -53,21 +39,7 @@ export default function RootLayout({
           </Script>
         </head>
         <body suppressHydrationWarning>
-          <ConsoleFilter />
-          <DeveloperModeController />
-          <CustomCssController />
-          <Suspense>
-            <TooltipProvider>
-              <NextIntlProvider>
-                <ExtensionMessagesProvider>
-                  <AppLockGate>
-                    <AppRuntime>{children}<CustomUpdateGuard /></AppRuntime>
-                  </AppLockGate>
-                </ExtensionMessagesProvider>
-              </NextIntlProvider>
-            </TooltipProvider>
-          </Suspense>
-          <Toaster closeButton richColors position="top-center" />
+          <ClientProviders>{children}</ClientProviders>
         </body>
       </html>
     </>

@@ -1,17 +1,22 @@
 import { Store } from '@tauri-apps/plugin-store'
-import { writeFile, exists, mkdir } from '@tauri-apps/plugin-fs'
+import { BaseDirectory, writeFile, exists, mkdir, remove } from '@tauri-apps/plugin-fs'
 import { v4 as uuidv4 } from 'uuid'
+import { RECORD_TAB_PREFIX } from '@/app/core/main/mark/mark-record-tab'
 import { isImageHostingReady, uploadImage } from './imageHosting'
 import { getFilePathOptions, isAbsoluteFsPath, toWorkspaceRelativePath } from './workspace'
-import { convertImageByWorkspace } from './utils'
+import { convertImage, convertImageByWorkspace } from './utils'
 import { toMarkdownImagePath } from './markdown-image-path'
 import { getWritingAssetsDirName } from './writing-assets-path'
 import useArticleStore from '@/stores/article'
+import { RECORD_INLINE_IMAGE_DIRECTORY, RECORD_INLINE_IMAGE_EXTENSIONS } from '@/lib/record-inline-images'
 import {
   captureStaticAssetSyncSource,
   enqueueStaticAssetSync,
   uploadStaticAssetNow,
 } from '@/lib/sync/static-asset-sync-queue'
+
+export type ImageUploadStage = 'saving' | 'syncing' | 'uploading'
+type ReportImageStage = (stage: ImageUploadStage) => void
 
 export interface ImageUploadResult {
   /** Webview 可访问的 URL（用于编辑器显示） */
@@ -28,13 +33,42 @@ export interface ImageUploadResult {
  */
 export async function saveImageToWorkspace(
   file: File,
-  activeFilePath: string
+  activeFilePath: string,
+  report?: ReportImageStage
 ): Promise<ImageUploadResult> {
+  report?.('saving')
+  const staged = await stageWorkspaceImage(file, await toWorkspaceRelativePath(activeFilePath))
+  await staged.commit(report)
+  return {
+    src: await convertImageByWorkspace(staged.imageRelativePath),
+    relativePath: staged.markdownRelativePath,
+    useImageHosting: false,
+  }
+}
+
+// Keep an uncommitted copy out of the file tree and sync queue until its note is saved.
+export async function stageWorkspaceImage(file: File, activeFilePath: string, current = () => true) {
   const syncSource = captureStaticAssetSyncSource()
-  const { imageRelativePath, markdownRelativePath } = await saveImageLocally(file, activeFilePath)
+  const { imageRelativePath, markdownRelativePath, imageDir, pathOptions } = await saveImageLocally(file, activeFilePath, current)
+  return {
+    imageRelativePath, markdownRelativePath,
+    discard: () => remove(pathOptions.path, { baseDir: pathOptions.baseDir }),
+    async commit(report?: ReportImageStage) {
+      if (!current()) return
+      try {
+        await syncImageIntoFileTree(imageDir, imageRelativePath)
+      } finally {
+        if (current()) await syncSavedImage(imageRelativePath, syncSource, report)
+      }
+    },
+  }
+}
+
+async function syncSavedImage(imageRelativePath: string, syncSource: ReturnType<typeof captureStaticAssetSyncSource>, report?: ReportImageStage) {
   const articleStore = useArticleStore.getState()
 
   if (articleStore.syncStaticAssets) {
+    report?.('syncing')
     enqueueStaticAssetSync(imageRelativePath, syncSource)
     try {
       await uploadStaticAssetNow(imageRelativePath, syncSource)
@@ -42,12 +76,35 @@ export async function saveImageToWorkspace(
       console.error('[ImageHandler] Failed to auto-upload local image:', error)
     }
   }
+}
 
-  return {
-    src: await convertImageByWorkspace(imageRelativePath),
-    relativePath: markdownRelativePath,
-    useImageHosting: false,
+export async function saveImageToEditor(
+  file: File,
+  activeFilePath: string,
+  report?: ReportImageStage
+): Promise<ImageUploadResult> {
+  if (!activeFilePath.startsWith(RECORD_TAB_PREFIX)) return saveImageToWorkspace(file, activeFilePath, report)
+
+  report?.('saving')
+
+  const id = activeFilePath.slice(RECORD_TAB_PREFIX.length)
+  const numericId = Number(id)
+  if (!Number.isSafeInteger(numericId) || numericId < 1 || String(numericId) !== id) {
+    throw new Error('Invalid record ID for image storage')
   }
+
+  const mimeExtension = file.type.toLowerCase().match(/^image\/([a-z0-9]+)/)?.[1]
+  const nameExtension = file.name.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1]
+  const extension = [mimeExtension, nameExtension].find(candidate => (
+    RECORD_INLINE_IMAGE_EXTENSIONS.some(allowed => allowed === candidate)
+  )) || 'png'
+  const directory = `${RECORD_INLINE_IMAGE_DIRECTORY}/${id}`
+  const relativePath = `${directory}/${uuidv4()}.${extension}`
+  const options = { baseDir: BaseDirectory.AppData }
+  await mkdir(directory, { ...options, recursive: true })
+  await writeFile(relativePath, new Uint8Array(await file.arrayBuffer()), options)
+
+  return { src: await convertImage(relativePath), relativePath, useImageHosting: false }
 }
 
 /**
@@ -58,7 +115,8 @@ export async function saveImageToWorkspace(
  */
 export async function handleImageUpload(
   file: File,
-  activeFilePath?: string
+  activeFilePath?: string,
+  report?: ReportImageStage
 ): Promise<ImageUploadResult> {
   // 检查是否配置了图床
   const isConfigured = await isImageHostingConfigured()
@@ -66,6 +124,7 @@ export async function handleImageUpload(
   // 1. 如果配置了图床，尝试上传
   if (isConfigured) {
     try {
+      report?.('uploading')
       const imageHostingUrl = await uploadImage(file)
       if (imageHostingUrl) {
         return {
@@ -87,7 +146,7 @@ export async function handleImageUpload(
   // 2. 如果没有配置图床，保存到本地
   if (activeFilePath) {
     try {
-      return await saveImageToWorkspace(file, activeFilePath)
+      return await saveImageToEditor(file, activeFilePath, report)
     } catch (error) {
       console.error('Failed to save image locally:', error)
       throw error
@@ -100,21 +159,17 @@ export async function handleImageUpload(
 /**
  * 将图片保存到与 Markdown 文件相同的目录
  * @param file 图片文件
- * @param markdownPath Markdown 文件的路径（可以是完整路径、相对路径或文件名）
+ * @param markdownPath 工作区相对路径，已去掉存储根目录前缀
  * @returns 图片的工作区相对路径，以及写回 Markdown 时应使用的相对路径
  */
-async function saveImageLocally(file: File, markdownPath: string): Promise<{
-  imageRelativePath: string
-  markdownRelativePath: string
-}> {
+async function saveImageLocally(file: File, markdownPath: string, current: () => boolean) {
   // 生成唯一的图片文件名
   const ext = file.name.split('.').pop() || 'png'
   const filename = `${uuidv4()}.${ext}`.replace(/\s/g, '_')
 
   const store = await Store.load('store.json')
   const assetsDirName = getWritingAssetsDirName(await store.get<string>('assetsPath'))
-  const workspaceRelativeMarkdownPath = await toWorkspaceRelativePath(markdownPath)
-  const normalizedMarkdownPath = workspaceRelativeMarkdownPath
+  const normalizedMarkdownPath = markdownPath
     .trim()
     .replace(/\\/g, '/')
     .replace(/^\.\//, '')
@@ -134,6 +189,7 @@ async function saveImageLocally(file: File, markdownPath: string): Promise<{
   const imageRelativePath = `${imageDir}/${filename}`
 
   // 确保目录存在
+  if (!current()) throw new Error('WORKSPACE_CHANGED')
   await ensureDirectoryExists(imageDir)
 
   // 读取并保存文件
@@ -141,18 +197,16 @@ async function saveImageLocally(file: File, markdownPath: string): Promise<{
   const uint8Array = new Uint8Array(arrayBuffer)
 
   const pathOptions = await getFilePathOptions(imageRelativePath)
-
+  if (!current()) throw new Error('WORKSPACE_CHANGED')
   await writeFile(pathOptions.path, uint8Array, {
     baseDir: pathOptions.baseDir,
+    createNew: true,
   })
 
   // 返回相对于工作区的路径
-  const workspaceRelativeImagePath = await toWorkspaceRelativePath(imageRelativePath)
-  await syncImageIntoFileTree(imageDir, workspaceRelativeImagePath)
-
   return {
-    imageRelativePath: workspaceRelativeImagePath,
-    markdownRelativePath: toMarkdownImagePath(markdownPathForStorage, workspaceRelativeImagePath),
+    imageDir, pathOptions, imageRelativePath,
+    markdownRelativePath: toMarkdownImagePath(markdownPathForStorage, imageRelativePath),
   }
 }
 

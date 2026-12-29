@@ -1,4 +1,8 @@
 'use client'
+import { imageApis, type ImageApi } from '@/lib/ai/image-preferences'
+import { Textarea } from '@/components/ui/textarea'
+import { ImageConnectionButton } from '../components/image-connection-button'
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { NoteGenModelLabel } from '@/components/notegen-model-label'
 import { Button } from "@/components/ui/button"
 import { ButtonGroup } from "@/components/ui/button-group"
@@ -30,6 +34,7 @@ import {
   ChevronDown,
   CircleCheck,
   CircleX,
+  ImagePlus,
   ListOrdered,
   LoaderCircle,
   MessageSquare,
@@ -41,15 +46,18 @@ import {
 import { ModelConfig, ModelType, AiConfig } from "../config"
 import { useTranslations } from 'next-intl'
 import ModelSelect from "./modelSelect"
-import { useState, useRef } from "react"
+import { useEffect, useState, useRef } from "react"
 import { createOpenAIClient } from "@/lib/ai/utils"
 import { toast } from "@/hooks/use-toast"
-import { blobToBytes, invokeAiBinary, invokeAiJson, invokeAiMultipart, resolveAiRequestConfig } from "@/lib/ai/tauri-client"
+import { SpeechModelOptions } from './speech-model-options'
+import { checkSpeechConnection } from '@/lib/speech/connection'
+import { invokeAiJson, resolveAiRequestConfig } from "@/lib/ai/tauri-client"
 
 interface ModelCardProps {
   modelConfig: ModelConfig
   aiConfig: AiConfig
   mobile?: boolean
+  manualModelFetch?: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
   onUpdate: <K extends keyof ModelConfig>(modelId: string, field: K, value: ModelConfig[K]) => void
@@ -69,6 +77,7 @@ const modelTypeOptions: Array<{
   icon: LucideIcon
 }> = [
   { value: 'chat', icon: MessageSquare },
+  { value: 'image', icon: ImagePlus },
   { value: 'tts', icon: Volume2 },
   { value: 'stt', icon: Mic },
   { value: 'embedding', icon: ChartScatter },
@@ -79,15 +88,25 @@ export default function ModelCard({
   modelConfig,
   aiConfig,
   mobile = false,
+  manualModelFetch = false,
   open,
   onOpenChange,
   onUpdate,
   onDelete,
 }: ModelCardProps) {
   const t = useTranslations('settings.ai')
+  const images = useTranslations('settings.ai.imageTests')
   const tc = useTranslations('common')
   const [checkState, setCheckState] = useState<'ok' | 'error' | 'checking' | 'init'>('init')
   const abortControllerRef = useRef<AbortController | null>(null)
+
+  if (useInputsChanged([modelConfig, aiConfig.baseURL, aiConfig.apiKey, aiConfig.customHeaders, aiConfig.proxyMode, aiConfig.proxyURL])) {
+    setCheckState('init')
+  }
+
+  useEffect(() => {
+    return () => abortControllerRef.current?.abort()
+  }, [modelConfig, aiConfig.baseURL, aiConfig.apiKey, aiConfig.customHeaders, aiConfig.proxyMode, aiConfig.proxyURL])
 
   const handleCheck = async () => {
     // 取消之前的请求
@@ -96,27 +115,31 @@ export default function ModelCard({
     }
     
     setCheckState('checking')
-    abortControllerRef.current = new AbortController()
-    
+    const controller = new AbortController()
+    abortControllerRef.current = controller
+    const { signal } = controller
+
     try {
-      const aiStatus = await checkModelStatus(modelConfig, aiConfig, abortControllerRef.current.signal)
+      const aiStatus = await checkModelStatus(modelConfig, aiConfig, signal)
+      if (signal.aborted) return
       if (aiStatus) {
         setCheckState('ok')
         toast({
-          description: t('connectionSuccess')
+          description: modelConfig.modelType === 'stt' ? t('speech.connected') : t('connectionSuccess')
         })
       } else {
         setCheckState('error')
       }
     } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') {
-        return
-      }
+      if (signal.aborted) return
       setCheckState('error')
+      toast({ description: error instanceof Error ? error.message : t('connectionFailed'), variant: 'destructive' })
+    } finally {
+      if (abortControllerRef.current === controller) abortControllerRef.current = null
     }
   }
 
-  const checkModelStatus = async (model: ModelConfig, aiConfig: AiConfig, signal?: AbortSignal) => {
+  const checkModelStatus = async (model: ModelConfig, aiConfig: AiConfig, signal: AbortSignal) => {
     try {
       if (!model.model || !aiConfig.baseURL) return false
 
@@ -168,44 +191,8 @@ export default function ModelCard({
           return true
 
         case 'tts':
-          const testAudioText = '测试音频生成'
-          const ttsBuffer = await invokeAiBinary({
-            config: requestConfig,
-            path: '/audio/speech',
-            method: 'POST',
-            body: {
-              model: model.model,
-              input: testAudioText,
-              voice: model.voice || 'alloy'
-            }
-          }, signal)
-          if (!ttsBuffer.byteLength) {
-            throw new Error('TTS模型返回格式不正确')
-          }
-          return true
-
         case 'stt':
-          const testAudioBlob = new Blob([new Uint8Array(100)], { type: 'audio/webm' })
-          try {
-            await invokeAiMultipart({
-              config: requestConfig,
-              path: '/audio/transcriptions',
-              fileFieldName: 'file',
-              fields: {
-                model: model.model
-              },
-              file: {
-                bytes: await blobToBytes(testAudioBlob),
-                fileName: 'test.webm',
-                contentType: 'audio/webm',
-              }
-            }, signal)
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error)
-            if (message.includes('401') || message.includes('403')) {
-              throw new Error(message)
-            }
-          }
+          await checkSpeechConnection(aiConfig, model, signal)
           return true
 
         default:
@@ -216,10 +203,11 @@ export default function ModelCard({
               role: 'user' as const,
               content: 'Hello'
             }],
-          })
+          }, { signal })
           return true
       }
     } catch (error) {
+      if (signal.aborted) return false
       toast({
         description: error instanceof Error ? error.message : 'Error',
         variant: 'destructive'
@@ -241,6 +229,20 @@ export default function ModelCard({
     }
   }
 
+  const checkButton = modelConfig.modelType === 'image' ? (
+    <ImageConnectionButton provider={aiConfig} model={modelConfig.model} api={modelConfig.imageApi} workflow={modelConfig.imageWorkflow} />
+  ) : (
+    <Button
+      variant="outline"
+      size="sm"
+      onClick={handleCheck}
+      disabled={!modelConfig.model?.trim() || !aiConfig.baseURL?.trim() || checkState === 'checking'}
+    >
+      {renderCheckIcon()}
+      {t('checkConnection')}
+    </Button>
+  )
+
   return (
     <Collapsible open={open} onOpenChange={onOpenChange}>
       <Card size="sm">
@@ -251,7 +253,7 @@ export default function ModelCard({
           >
             <div className="flex min-w-0 items-start justify-between gap-3">
               <CardTitle className="min-w-0 flex-1 break-words text-base font-semibold">
-                <NoteGenModelLabel model={modelConfig.model || t('newModel')} builtin={aiConfig.key === 'note-gen-free'} />
+                <NoteGenModelLabel model={modelConfig.model || t('newModel')} modelType={modelConfig.modelType} builtin={aiConfig.key === 'note-gen-free'} />
               </CardTitle>
               <div onClick={(event) => event.stopPropagation()}>
                 <CollapsibleTrigger asChild>
@@ -274,15 +276,7 @@ export default function ModelCard({
                 {t(`modelType.${modelConfig.modelType}`)}
               </Badge>
               <ButtonGroup>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={handleCheck}
-                  disabled={!modelConfig.model || checkState === 'checking'}
-                >
-                  {renderCheckIcon()}
-                  {t('checkConnection')}
-                </Button>
+                {checkButton}
                 <Button
                   variant="outline"
                   size="icon-sm"
@@ -300,7 +294,7 @@ export default function ModelCard({
             onClick={() => onOpenChange(!open)}
           >
             <CardTitle className="flex min-w-0 items-center gap-2">
-              <span className="truncate"><NoteGenModelLabel model={modelConfig.model || t('newModel')} builtin={aiConfig.key === 'note-gen-free'} /></span>
+              <span className="truncate"><NoteGenModelLabel model={modelConfig.model || t('newModel')} modelType={modelConfig.modelType} builtin={aiConfig.key === 'note-gen-free'} /></span>
               <Badge variant="secondary">
                 {t(`modelType.${modelConfig.modelType}`)}
               </Badge>
@@ -310,15 +304,7 @@ export default function ModelCard({
               onClick={(event) => event.stopPropagation()}
             >
               <ButtonGroup>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={handleCheck}
-                  disabled={!modelConfig.model || checkState === 'checking'}
-                >
-                  {renderCheckIcon()}
-                  {t('checkConnection')}
-                </Button>
+                {checkButton}
                 <Button
                   variant="outline"
                   size="icon-sm"
@@ -351,6 +337,7 @@ export default function ModelCard({
                   model={modelConfig.model}
                   setModel={(model) => onUpdate(modelConfig.id, 'model', model)}
                   aiConfig={aiConfig}
+                  manualFetch={manualModelFetch}
                 />
               </Field>
 
@@ -373,7 +360,7 @@ export default function ModelCard({
                     value={modelConfig.modelType}
                     onValueChange={(value) => onUpdate(modelConfig.id, 'modelType', value as ModelType)}
                   >
-                    <TabsList className="grid h-8 w-full grid-cols-5">
+                    <TabsList className="grid h-8 w-full grid-cols-6">
                       {modelTypeOptions.map(({ value, icon: Icon }) => (
                         <TabsTrigger
                           key={value}
@@ -389,6 +376,24 @@ export default function ModelCard({
                   </Tabs>
                 )}
               </Field>
+
+              {modelConfig.modelType === 'image' && (
+                <Field>
+                  <FieldLabel>{images('api')}</FieldLabel>
+                  <ResponsiveSelect title={images('api')} value={modelConfig.imageApi ?? 'auto'}
+                    onValueChange={value => onUpdate(modelConfig.id, 'imageApi', value as ImageApi)}
+                    options={imageApis.map(value => ({ value, label: images('apis.' + value) }))} />
+                  {modelConfig.imageApi === 'comfy' ? (
+                    <>
+                      <FieldDescription>{images('workflow')}</FieldDescription>
+                      <code className="text-xs text-muted-foreground">{'{{prompt}} · {{negative}} · {{width}} · {{height}} · {{seed}} · {{image}}'}</code>
+                      <Textarea rows={4} maxRows={10} className="font-mono text-xs"
+                        aria-label={images('workflow')} value={modelConfig.imageWorkflow ?? ''}
+                        onChange={event => onUpdate(modelConfig.id, 'imageWorkflow', event.target.value)} />
+                    </>
+                  ) : <FieldDescription>{t('imageGenerationHint')}</FieldDescription>}
+                </Field>
+              )}
 
               {modelConfig.modelType === 'chat' && (
                 <Collapsible className="flex flex-col gap-3">
@@ -409,7 +414,7 @@ export default function ModelCard({
                           <Field>
                             <FieldLabel>{t('maxTokens')}</FieldLabel>
                             <Input
-                              type="number"
+                              type="number" inputMode="numeric" aria-label={t('maxTokens')}
                               min={1}
                               step={1}
                               value={modelConfig.maxTokens ?? ''}
@@ -425,7 +430,7 @@ export default function ModelCard({
                           <Field>
                             <FieldLabel>{t('contextWindow')}</FieldLabel>
                             <Input
-                              type="number"
+                              type="number" inputMode="numeric" aria-label={t('contextWindow')}
                               min={1024}
                               step={1024}
                               value={modelConfig.contextWindow ?? ''}
@@ -518,15 +523,12 @@ export default function ModelCard({
                 </Collapsible>
               )}
 
-              {modelConfig.modelType === 'tts' && (
-                <Field>
-                  <FieldLabel>{t('voice')}</FieldLabel>
-                  <Input
-                    value={modelConfig.voice || ''}
-                    onChange={(event) => onUpdate(modelConfig.id, 'voice', event.target.value)}
-                    placeholder={t('voicePlaceholder')}
-                  />
-                </Field>
+              {(modelConfig.modelType === 'tts' || modelConfig.modelType === 'stt') && aiConfig.key !== 'note-gen-free' && (
+                <SpeechModelOptions
+                  model={modelConfig}
+                  onUpdate={options => onUpdate(modelConfig.id, 'speech', options)}
+                  onVoiceChange={voice => onUpdate(modelConfig.id, 'voice', voice)}
+                />
               )}
             </FieldGroup>
           </CardContent>

@@ -1,9 +1,10 @@
 import type OpenAI from 'openai'
+import type { Chat } from '@/db/chats'
 import type { AiConfig } from '@/app/core/setting/config'
 import type { RuntimeChatAttachment } from '@/lib/chat-attachments'
 import type { AgentImageAttachment } from '@/lib/chat-image-context'
 import type { ChatResponsePreview, PendingChatUi, RequestChatUi } from '@/lib/chat-ui/types'
-import type { KnowledgeWikiPageCandidate } from '@/types/knowledge'
+import type { KnowledgeWikiPageCandidate, KnowledgeOriginalGrant, RagSourceDetail } from '@/types/knowledge'
 
 export type JsonPrimitive = string | number | boolean | null
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[]
@@ -77,8 +78,10 @@ export type AgentPermissionMode = 'read-only' | 'ask' | 'auto-edit'
 
 export interface AgentContextSnapshot {
   activeChatId?: number
+  conversationId?: number
   activeFilePath?: string
   activeCanvasId?: string
+  lastGeneratedImage?: import('./generated-images').GeneratedImage
   currentEditorState?: AgentEditorStateSnapshot
   userInput: string
   currentQuote?: AgentQuoteSnapshot
@@ -126,6 +129,12 @@ export interface AgentSkillSummary {
 }
 
 export interface AgentToolExecutionContext {
+  imageGeneration?: Awaited<ReturnType<typeof import('./tools/image-tools').prepareImageGeneration>>
+  onTaskCleanup?: (cleanup: () => Promise<void>) => void
+  skillCommand?: import('@/lib/skills/runtime').PreparedSkillCommand
+  onProgress?: (message: string) => void
+  aiConfig?: AiConfig
+  startConversationTask?: (firstMessage: Chat) => void
   requestUserQuestion?: (questions: AgentUserQuestion[], signal?: AbortSignal) => Promise<AgentUserAnswer[] | null>
   requestUserInteraction?: RequestChatUi
   signal?: AbortSignal
@@ -142,6 +151,25 @@ export interface AgentChange {
   after?: string
   reversible: boolean
   summary?: string
+  /** Workspace identity captured before the write; never infer it from the current UI. */
+  workspacePath?: string
+  revertedAt?: number
+  outcome?: 'applied' | 'unverified'
+}
+
+export interface AgentEditPreview {
+  canApproveSkillTask?: boolean
+  parseInlineMarkdown?: boolean
+  kind?: 'editor' | 'file'
+  operation?: 'create' | 'update' | 'delete'
+  version?: number
+  baseContent?: string
+  previewParams?: Record<string, unknown>
+  originalContent?: string
+  modifiedContent?: string
+  filePath?: string
+  from?: number
+  to?: number
 }
 
 export interface AgentToolResult {
@@ -152,6 +180,7 @@ export interface AgentToolResult {
   changes?: AgentChange[]
   /** Private evidence grants; the model receives only lightweight page previews. */
   wikiPages?: KnowledgeWikiPageCandidate[]
+  sourceGrants?: Record<string, KnowledgeOriginalGrant>
 }
 
 export interface AgentTool {
@@ -185,15 +214,10 @@ export type AgentRunStatus =
   | 'failed'
 
 export interface AgentTraceEvent {
+  editSkipped?: boolean
+  editOutcome?: 'applied' | 'not-applied' | 'cancelled' | 'stale' | 'unverified'
   approvalDecision?: AgentApprovalDecision
-  approvalPreview?: {
-    previewParams?: Record<string, unknown>
-    originalContent?: string
-    modifiedContent?: string
-    filePath?: string
-    from?: number
-    to?: number
-  }
+  approvalPreview?: AgentEditPreview
   id: string
   runId: string
   type:
@@ -221,7 +245,7 @@ export interface AgentTraceEvent {
   streamedCharacterCount?: number
 }
 
-export interface AgentApprovalRequest {
+export interface AgentApprovalRequest extends AgentEditPreview {
   id: string
   runId: string
   toolName: string
@@ -240,13 +264,17 @@ export interface AgentApprovalRequest {
 }
 
 export interface AgentRuntimeInput {
+  supportsConversationScheduling?: boolean
+  scheduled?: { requireWeb: boolean; readWorkspace: boolean; workspace: string }
   userInput: string
   aiConfig?: AiConfig
   messages?: OpenAI.Chat.ChatCompletionMessageParam[]
   imageUrls?: string[]
   activeChatId?: number
   activeFilePath?: string
+  activeEditorOnly?: boolean
   activeCanvasId?: string
+  lastGeneratedImage?: import('./generated-images').GeneratedImage
   currentEditorState?: AgentEditorStateSnapshot
   currentQuote?: AgentQuoteSnapshot
   availableSkills?: AgentSkillSummary[]
@@ -261,6 +289,7 @@ export interface AgentRuntimeInput {
 }
 
 export interface AgentSteeringPayload {
+  selectedMcpServerIds: string[]
   sequence: number
   text: string
   selectedSkills?: string[]
@@ -271,7 +300,7 @@ export interface AgentSteeringPayload {
   imageAttachments?: AgentImageAttachment[]
 }
 
-export type AgentApprovalDecision = 'approved' | 'denied' | 'steered'
+export type AgentApprovalDecision = 'approved' | 'approved-skill-task' | 'denied' | 'steered'
 
 export interface AgentUserQuestion {
   question: string
@@ -285,6 +314,9 @@ export interface AgentUserAnswer {
 }
 
 export interface AgentRuntimeCallbacks {
+  initializeMcp?: (selectedServerIds: string[]) => Promise<string[]>
+  onUsage?: (tokens: number) => void
+  startConversationTask?: AgentToolExecutionContext['startConversationTask']
   requestUserQuestion?: AgentToolExecutionContext['requestUserQuestion']
   requestUserInteraction?: RequestChatUi
   onStatus?: (status: AgentRunStatus) => void
@@ -300,14 +332,7 @@ export interface AgentRuntimeCallbacks {
   requestConfirmation?: (
     toolName: string,
     params: Record<string, unknown>,
-    context?: {
-      previewParams?: Record<string, unknown>
-      originalContent?: string
-      modifiedContent?: string
-      filePath?: string
-      from?: number
-      to?: number
-    }
+    context?: AgentEditPreview
   ) => Promise<AgentApprovalDecision>
 }
 
@@ -370,7 +395,7 @@ export interface ConfirmationRecord {
   params: Record<string, any>
   status: 'pending' | 'confirmed' | 'cancelled' | 'superseded'
   timestamp: number
-  scope?: 'once' | 'conversation'
+  scope?: 'once' | 'conversation' | 'skill-task'
   sessionApprovalType?: 'runtime-script'
   sessionApprovalKey?: string
 }
@@ -406,7 +431,7 @@ export interface AgentState {
   changes?: AgentChange[]
   maxIterations: number
   currentIteration: number
-  pendingConfirmation?: {
+  pendingConfirmation?: AgentEditPreview & {
     id?: string
     runId?: string
     chatId?: number
@@ -430,24 +455,7 @@ export interface AgentState {
   selectedSkills?: string[]
   currentStepStartTime?: number
   ragSources?: string[]
-  ragSourceDetails?: Array<{
-    filepath: string
-    filename: string
-    content: string
-    sourceKey?: string
-    sourceType?: 'article' | 'record' | 'canvas'
-    sourceId?: string
-    locator?: {
-      filePath?: string
-      markId?: number
-      tagId?: number
-      canvasId?: string
-      nodeIds?: string[]
-    }
-    updatedAt?: number
-    evidenceKind?: 'wiki' | 'source'
-    wikiPageId?: string
-  }>
+  ragSourceDetails?: RagSourceDetail[]
   isFinalAnswerMode?: boolean
   finalAnswerContent?: string
 }

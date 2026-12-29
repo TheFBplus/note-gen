@@ -27,9 +27,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use unicode_normalization::UnicodeNormalization;
 use url::Url;
 use uuid::Uuid;
+#[cfg(desktop)]
 use zip::{CompressionMethod, ZipArchive};
 
-const PLUGIN_API_VERSION: &str = "0.1.12";
+const PLUGIN_API_VERSION: &str = "0.1.13";
 const PLUGIN_STATE_SCHEMA_VERSION: u32 = 1;
 const MARKET_SCHEMA_VERSION: u32 = 1;
 const INTEGRITY_SCHEMA_VERSION: u32 = 1;
@@ -41,16 +42,21 @@ const PLUGIN_HOST_STATE_FILE: &str = "host-state.json";
 const PLUGIN_STORAGE_FILE: &str = "storage.json";
 const DEVELOPER_MODE_KEY: &str = "developerMode";
 const PACKAGE_SIGNATURE_DOMAIN: &[u8] = b"NOTEGEN_PLUGIN_SIGNATURE_V1\0";
+#[cfg(desktop)]
 const MAX_ARCHIVE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_UNCOMPRESSED_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_ENTRY_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ENTRY_SOURCE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 256;
 const MAX_PATH_DEPTH: usize = 12;
+#[cfg(desktop)]
 const MAX_COMPRESSION_RATIO: u64 = 100;
 const MAX_INDEX_BYTES: u64 = 5 * 1024 * 1024;
+#[cfg(desktop)]
 const MAX_MARKET_STATISTICS_BYTES: u64 = 512 * 1024;
+#[cfg(desktop)]
 const MARKET_STATISTICS_TTL_MS: u64 = 5 * 60 * 1_000;
+#[cfg(desktop)]
 const MARKET_STATISTICS_URL: &str = "https://download.notegen.top/plugins/stats/v1/stats.json";
 const MAX_SIGNATURE_BYTES: u64 = 8 * 1024;
 const MAX_NOTE_BYTES: u64 = 2 * 1024 * 1024;
@@ -61,6 +67,7 @@ const MAX_PLUGIN_STORAGE_BYTES: usize = 1024 * 1024;
 const MAX_PLUGIN_STORAGE_KEYS: usize = 256;
 const MAX_JAVASCRIPT_INTEGER: u64 = (1_u64 << 53) - 1;
 const MAX_MARKET_INDEX_VALIDITY_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
+#[cfg(desktop)]
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Reads can repair state.json from its backup, so they must serialize with
@@ -69,6 +76,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 // await or while deleting program/data directories.
 static PLUGIN_STATE_IO_LOCK: StdMutex<()> = StdMutex::new(());
 
+#[cfg(desktop)]
 const MARKET_ENDPOINTS: [(&str, &str); 2] = [
     (
         "https://download.notegen.top/plugins/v1/index.json",
@@ -86,6 +94,7 @@ pub struct PluginManager {
     mutation_lock: AsyncMutex<()>,
     host_state_lock: AsyncMutex<()>,
     storage_lock: AsyncMutex<()>,
+    #[cfg(desktop)]
     statistics_lock: AsyncMutex<()>,
     note_locks: StdMutex<BTreeMap<PathBuf, Arc<AsyncMutex<()>>>>,
 }
@@ -96,6 +105,7 @@ impl Default for PluginManager {
             mutation_lock: AsyncMutex::new(()),
             host_state_lock: AsyncMutex::new(()),
             storage_lock: AsyncMutex::new(()),
+            #[cfg(desktop)]
             statistics_lock: AsyncMutex::new(()),
             note_locks: StdMutex::new(BTreeMap::new()),
         }
@@ -158,6 +168,8 @@ pub enum PluginPlatform {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginPermissionDeclaration {
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<Vec<String>>,
     #[serde(default)]
     pub optional: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -358,6 +370,7 @@ impl Default for PluginStateFile {
     }
 }
 
+#[cfg(desktop)]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledPlugin {
@@ -376,6 +389,7 @@ pub struct InstalledPlugin {
     pub verified: bool,
 }
 
+#[cfg(desktop)]
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginSourceView {
@@ -383,6 +397,7 @@ pub enum PluginSourceView {
     Development,
 }
 
+#[cfg(desktop)]
 impl From<PluginSource> for PluginSourceView {
     fn from(value: PluginSource) -> Self {
         match value {
@@ -482,6 +497,7 @@ struct PluginMarketIndex {
     plugins: Vec<PluginMarketEntry>,
 }
 
+#[cfg(desktop)]
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginMarketSource {
@@ -489,6 +505,7 @@ pub enum PluginMarketSource {
     Cache,
 }
 
+#[cfg(desktop)]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginMarketCatalog {
@@ -503,6 +520,7 @@ pub struct PluginMarketCatalog {
 }
 
 // Advisory display data, kept separate from the signed installation catalog.
+#[cfg(desktop)]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginMarketStatistics {
@@ -519,12 +537,14 @@ pub struct PluginMarketStatistics {
     pub stale: bool,
 }
 
+#[cfg(desktop)]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PluginDownloadStatistics {
     pub downloads: u64,
     pub versions: BTreeMap<String, u64>,
 }
 
+#[cfg(desktop)]
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CachedMarketStatistics {
@@ -580,6 +600,7 @@ struct PackageContent {
     files: BTreeMap<String, ActualFile>,
 }
 
+#[cfg(desktop)]
 #[derive(Clone, Debug)]
 struct PreparedPackage {
     staging_dir: PathBuf,
@@ -587,6 +608,7 @@ struct PreparedPackage {
     content: PackageContent,
 }
 
+#[cfg(desktop)]
 #[derive(Clone, Debug)]
 struct ResolvedMarketRelease {
     entry: PluginMarketEntry,
@@ -594,6 +616,7 @@ struct ResolvedMarketRelease {
     publisher: PluginMarketPublisher,
 }
 
+#[cfg(desktop)]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInstallResult {
@@ -603,6 +626,7 @@ pub struct PluginInstallResult {
     pub permissions_changed: bool,
 }
 
+#[cfg(desktop)]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginUninstallResult {
@@ -809,6 +833,7 @@ fn now_ms() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
+#[cfg(desktop)]
 fn format_timestamp_ms(timestamp_ms: u64) -> String {
     let total_seconds = timestamp_ms / 1_000;
     let milliseconds = timestamp_ms % 1_000;
@@ -842,7 +867,7 @@ fn format_timestamp_ms(timestamp_ms: u64) -> String {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn sha256_file(path: &Path, byte_limit: u64) -> PluginResult<(String, u64)> {
@@ -882,7 +907,7 @@ fn sha256_file(path: &Path, byte_limit: u64) -> PluginResult<(String, u64)> {
         }
         digest.update(&buffer[..read]);
     }
-    Ok((format!("{:x}", digest.finalize()), total))
+    Ok((hex::encode(digest.finalize()), total))
 }
 
 fn decode_base64(value: &str, expected_bytes: usize, label: &str) -> PluginResult<Vec<u8>> {
@@ -1643,9 +1668,16 @@ fn validate_public_metadata_url(raw: &str, field: &str) -> PluginResult<()> {
 }
 
 fn validate_permissions(manifest: &PluginManifestV1) -> PluginResult<()> {
+    let (operator, target) = parse_api_requirement(&manifest.api_version, "Plugin apiVersion")?;
+    if manifest.permissions.keys().any(|key| matches!(key.as_str(),
+        "chat.message.read" | "chat.context.provide" | "credentials.use" | "tasks.schedule"))
+        && api_requirement_matches(&Version::new(0, 1, 12), &operator, &target)
+    {
+        return Err(plugin_error("InvalidManifest", "Service permissions require API ^0.1.13 or later"));
+    }
     for (permission, declaration) in &manifest.permissions {
         let valid = match permission.as_str() {
-            "records.read" | "records.write" | "chat.read" | "chat.write" | "ai.generate" | "clipboard.write" | "files.export" | "editor.style" | "terminal.open" => declaration.scope == "application",
+            "records.read" | "records.write" | "credentials.use" | "chat.message.read" | "tasks.schedule" | "chat.context.provide" | "chat.read" | "chat.write" | "ai.generate" | "clipboard.write" | "files.export" | "editor.style" | "terminal.open" => declaration.scope == "application",
             "editor.read" | "editor.write" => declaration.scope == "active-editor",
             "notes.read" | "attachments.read" => matches!(
                 declaration.scope.as_str(),
@@ -1664,6 +1696,17 @@ fn validate_permissions(manifest: &PluginManifestV1) -> PluginResult<()> {
                 "InvalidManifest",
                 format!("Unsupported plugin permission or scope: {permission}"),
             ));
+        }
+        if permission == "credentials.use" {
+            let aliases = declaration.aliases.as_deref().unwrap_or_default();
+            if declaration.description.is_none() || aliases.is_empty() || aliases.len() > 12
+                || aliases.iter().collect::<BTreeSet<_>>().len() != aliases.len()
+                || aliases.iter().any(|alias| !valid_credential_alias(alias))
+            {
+                return Err(plugin_error("InvalidManifest", "Declare unique credential aliases and a purpose"));
+            }
+        } else if declaration.aliases.is_some() {
+            return Err(plugin_error("InvalidManifest", "Only credentials.use accepts aliases"));
         }
         if let Some(description) = &declaration.description {
             validate_text(description, "permissions.description", 240)?;
@@ -1828,7 +1871,7 @@ fn validate_contributions(manifest: &PluginManifestV1) -> PluginResult<()> {
             ));
         }
         validate_localized_text(&view.title, "contributes.views.title", 240)?;
-        if !matches!(view.location.as_str(), "left-sidebar" | "right-sidebar" | "editor-tab" | "settings" | "title-bar-left" | "title-bar-center" | "title-bar-right" | "new-tab" | "document-top" | "document-bottom" | "file-panel" | "file-selection-panel" | "editor-toolbar" | "chat-input" | "chat-message-actions" | "record-list" | "record-detail" | "status-bar-panel" | "editor/selection-panel" | "editor-inline") {
+        if !matches!(view.location.as_str(), "left-sidebar" | "editor-tab" | "settings" | "title-bar-left" | "title-bar-center" | "title-bar-right" | "new-tab" | "document-top" | "document-bottom" | "file-panel" | "file-selection-panel" | "editor-toolbar" | "chat-input" | "chat-message-actions" | "record-list" | "record-detail" | "status-bar-panel" | "editor/selection-panel" | "editor-inline") {
             return Err(plugin_error("InvalidManifest", "Plugin view location is unsupported"));
         }
         if view.icon.as_ref().is_some_and(|icon| {
@@ -2039,13 +2082,14 @@ fn validate_locales(
             "Plugin defaultLocale and locales must be declared together",
         ));
     }
-    let renderer_names: Vec<&str> = manifest.resources.as_ref()
-        .and_then(|resources| resources.get("codeBlockRenderers"))
-        .and_then(Value::as_array).map(|renderers| renderers.iter()
-            .filter_map(|renderer| renderer.get("name").and_then(Value::as_str)).collect())
-        .unwrap_or_default();
+    let mut renderer_names = Vec::new();
+    for kind in ["codeBlockRenderers", "codeLineDecorations"] {
+        if let Some(items) = manifest.resources.as_ref().and_then(|r| r.get(kind)).and_then(Value::as_array) {
+            renderer_names.extend(items.iter().filter_map(|item| item["name"].as_str()));
+        }
+    }
     for name in &renderer_names {
-        validate_localized_text(name, "resources.codeBlockRenderers.name", 160)?;
+        validate_localized_text(name, "resources.codeBlock.name", 160)?;
     }
     if manifest.locales.is_empty() {
         if renderer_names.iter().any(|name| localization_key(name).is_some()) {
@@ -2226,6 +2270,7 @@ fn parse_locale_messages(bytes: &[u8]) -> PluginResult<BTreeMap<String, String>>
     Ok(messages)
 }
 
+#[cfg(desktop)]
 #[derive(Clone, Debug)]
 struct ArchiveEntryMeta {
     index: usize,
@@ -2234,6 +2279,7 @@ struct ArchiveEntryMeta {
     declared_size: u64,
 }
 
+#[cfg(desktop)]
 fn prepare_package(
     app: &AppHandle,
     package_path: &Path,
@@ -2320,17 +2366,18 @@ fn ensure_development_source_file(source_root: &Path, relative_path: &str) -> Pl
     Ok(source)
 }
 
-#[cfg(unix)]
+#[cfg(all(desktop, unix))]
 fn development_file_is_executable(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
     metadata.permissions().mode() & 0o111 != 0
 }
 
-#[cfg(not(unix))]
+#[cfg(all(desktop, not(unix)))]
 fn development_file_is_executable(_metadata: &fs::Metadata) -> bool {
     false
 }
 
+#[cfg(desktop)]
 fn ensure_snapshot_parent_directories(
     staging_dir: &Path,
     relative_path: &str,
@@ -2366,6 +2413,7 @@ fn ensure_snapshot_parent_directories(
     Ok(())
 }
 
+#[cfg(desktop)]
 fn copy_development_source_file(
     source_root: &Path,
     staging_dir: &Path,
@@ -2446,7 +2494,7 @@ fn copy_development_source_file(
         .sync_all()
         .map_err(|_| io_error("flush development snapshot file"))?;
 
-    let copied_sha256 = format!("{:x}", digest.finalize());
+    let copied_sha256 = hex::encode(digest.finalize());
     let integrity_mismatch = expected.is_some_and(|declared| {
         declared.size != copied || declared.sha256.as_str() != copied_sha256.as_str()
     });
@@ -2483,9 +2531,10 @@ fn development_snapshot_hash(content: &PackageContent) -> String {
         digest.update(file.size.to_be_bytes());
         digest.update(file.sha256.as_bytes());
     }
-    format!("{:x}", digest.finalize())
+    hex::encode(digest.finalize())
 }
 
+#[cfg(desktop)]
 fn prepare_development_directory(
     app: &AppHandle,
     source_path: &Path,
@@ -2654,6 +2703,7 @@ fn prepare_development_directory(
     result
 }
 
+#[cfg(desktop)]
 fn inspect_archive(archive: &mut ZipArchive<File>) -> PluginResult<Vec<ArchiveEntryMeta>> {
     if archive.len() == 0 || archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(plugin_error(
@@ -2716,7 +2766,8 @@ fn inspect_archive(archive: &mut ZipArchive<File>) -> PluginResult<Vec<ArchiveEn
                 "Plugin archive contains a non-regular file",
             ));
         }
-        let path = validate_package_path(entry.name(), directory)?;
+        let name = entry.name().map_err(|error| plugin_error("UnsafeArchive", error.to_string()))?;
+        let path = validate_package_path(&name, directory)?;
         if exact_paths.insert(path.clone(), directory).is_some() {
             return Err(plugin_error(
                 "UnsafeArchive",
@@ -2814,6 +2865,7 @@ fn inspect_archive(archive: &mut ZipArchive<File>) -> PluginResult<Vec<ArchiveEn
     Ok(entries)
 }
 
+#[cfg(desktop)]
 fn extract_archive(
     package_path: &Path,
     staging_dir: &Path,
@@ -2870,7 +2922,7 @@ fn extract_archive(
             "Plugin package changed while it was being read",
         ));
     }
-    let archive_sha256 = format!("{:x}", digest.finalize());
+    let archive_sha256 = hex::encode(digest.finalize());
     if expected_sha256.is_some_and(|expected| expected != archive_sha256.as_str()) {
         return Err(plugin_error(
             "IntegrityMismatch",
@@ -3457,7 +3509,7 @@ fn validate_market_permissions(permissions: &[String]) -> PluginResult<()> {
         if !matches!(
             permission.as_str(),
             "editor.read" | "editor.write" | "notes.read" | "notes.create" | "notes.open"
-                | "notes.list" | "notes.write" | "notes.delete" | "notes.move" | "network.fetch" | "attachments.read" | "attachments.create" | "records.read" | "records.write" | "chat.read" | "chat.write" | "ai.generate" | "clipboard.write" | "files.export" | "editor.style" | "terminal.open"
+                | "notes.list" | "notes.write" | "notes.delete" | "notes.move" | "network.fetch" | "attachments.read" | "attachments.create" | "records.read" | "records.write" | "credentials.use" | "chat.message.read" | "tasks.schedule" | "chat.context.provide" | "chat.read" | "chat.write" | "ai.generate" | "clipboard.write" | "files.export" | "editor.style" | "terminal.open"
         ) || !unique.insert(permission)
         {
             return Err(plugin_error(
@@ -3482,6 +3534,7 @@ fn parse_verified_market_index(
     Ok(index)
 }
 
+#[cfg(desktop)]
 fn market_catalog(index: PluginMarketIndex, source: PluginMarketSource, stale: bool) -> PluginMarketCatalog {
     PluginMarketCatalog {
         schema_version: index.schema_version,
@@ -3495,6 +3548,7 @@ fn market_catalog(index: PluginMarketIndex, source: PluginMarketSource, stale: b
     }
 }
 
+#[cfg(desktop)]
 fn catalog_to_index(catalog: &PluginMarketCatalog) -> PluginMarketIndex {
     PluginMarketIndex {
         schema_version: catalog.schema_version,
@@ -3506,6 +3560,7 @@ fn catalog_to_index(catalog: &PluginMarketCatalog) -> PluginMarketIndex {
     }
 }
 
+#[cfg(desktop)]
 fn build_market_client() -> PluginResult<reqwest::Client> {
     let redirect = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
@@ -3539,6 +3594,7 @@ fn build_market_client() -> PluginResult<reqwest::Client> {
         .map_err(|_| plugin_error("MarketUnavailable", "Unable to initialize marketplace client"))
 }
 
+#[cfg(desktop)]
 async fn fetch_limited(client: &reqwest::Client, url: &str, limit: u64) -> PluginResult<Vec<u8>> {
     let response = client
         .get(url)
@@ -3583,6 +3639,7 @@ fn cached_market_path(app: &AppHandle) -> PluginResult<PathBuf> {
     Ok(market_catalog_directory(app)?.join("verified-index.json"))
 }
 
+#[cfg(desktop)]
 fn validate_market_statistics(statistics: &PluginMarketStatistics) -> PluginResult<()> {
     let invalid = || plugin_error("InvalidMarket", "Plugin download statistics are invalid");
     if statistics.schema_version != 1
@@ -3618,6 +3675,7 @@ fn validate_market_statistics(statistics: &PluginMarketStatistics) -> PluginResu
     Ok(())
 }
 
+#[cfg(desktop)]
 async fn fetch_market_statistics(app: &AppHandle, force: bool) -> PluginResult<PluginMarketStatistics> {
     let path = market_catalog_directory(app)?.join("download-statistics.json");
     // Invalid/missing advisory cache must never prevent fetching fresh data.
@@ -3696,6 +3754,7 @@ fn load_market_high_water(app: &AppHandle) -> PluginResult<Option<MarketHighWate
     Ok(Some(high_water))
 }
 
+#[cfg(desktop)]
 fn market_high_water(index: &PluginMarketIndex, index_bytes: &[u8]) -> MarketHighWater {
     MarketHighWater {
         schema_version: MARKET_SCHEMA_VERSION,
@@ -3721,6 +3780,7 @@ fn validate_against_market_high_water(
     Ok(())
 }
 
+#[cfg(desktop)]
 fn save_market_high_water(app: &AppHandle, high_water: &MarketHighWater) -> PluginResult<()> {
     let bytes = serde_json::to_vec(high_water)
         .map_err(|_| plugin_error("Internal", "Unable to serialize marketplace high-water mark"))?;
@@ -3770,6 +3830,7 @@ fn load_cached_market(app: &AppHandle) -> PluginResult<Option<(PluginMarketIndex
     Ok(Some((index, index_bytes, envelope.signature_base64)))
 }
 
+#[cfg(desktop)]
 fn save_cached_market(app: &AppHandle, index_bytes: &[u8], signature: &str) -> PluginResult<()> {
     let envelope = CachedMarketEnvelope {
         schema_version: MARKET_SCHEMA_VERSION,
@@ -3782,6 +3843,7 @@ fn save_cached_market(app: &AppHandle, index_bytes: &[u8], signature: &str) -> P
     atomic_write(&cached_market_path(app)?, &bytes)
 }
 
+#[cfg(desktop)]
 async fn fetch_market_catalog(app: &AppHandle, refresh: bool) -> PluginResult<PluginMarketCatalog> {
     // Resolve the trust anchor before touching the network. A missing or malformed
     // build-time key must never degrade into an unsigned marketplace request.
@@ -3872,6 +3934,7 @@ async fn fetch_market_catalog(app: &AppHandle, refresh: bool) -> PluginResult<Pl
         })
 }
 
+#[cfg(desktop)]
 fn release_compatible(app: &AppHandle, release: &PluginMarketRelease) -> PluginResult<bool> {
     if release.revoked.is_some() { return Ok(false); }
     let minimum_app = Version::parse(&release.min_app_version)
@@ -3890,6 +3953,7 @@ fn release_compatible(app: &AppHandle, release: &PluginMarketRelease) -> PluginR
         && api_requirement_matches(&supported_api, &api_operator, &api_target))
 }
 
+#[cfg(desktop)]
 fn resolve_market_release(
     app: &AppHandle,
     index: &PluginMarketIndex,
@@ -3970,6 +4034,7 @@ fn resolve_market_release(
     })
 }
 
+#[cfg(desktop)]
 fn validate_package_against_release(
     prepared: &PreparedPackage,
     resolved: &ResolvedMarketRelease,
@@ -4001,6 +4066,7 @@ fn validate_package_against_release(
     verify_package_signature(&prepared.content, &resolved.publisher.public_key)
 }
 
+#[cfg(desktop)]
 async fn download_market_package(
     app: &AppHandle,
     release: &PluginMarketRelease,
@@ -4070,7 +4136,7 @@ async fn download_market_package(
             output
                 .sync_all()
                 .map_err(|_| io_error("flush plugin download"))?;
-            let actual_sha256 = format!("{:x}", digest.finalize());
+            let actual_sha256 = hex::encode(digest.finalize());
             if actual_sha256 != release.package_sha256 {
                 return Err(plugin_error(
                     "IntegrityMismatch",
@@ -4280,6 +4346,7 @@ fn validate_plugin_state(state: &PluginStateFile) -> PluginResult<()> {
     Ok(())
 }
 
+#[cfg(desktop)]
 fn save_plugin_state(app: &AppHandle, state: &PluginStateFile) -> PluginResult<()> {
     validate_plugin_state(state)?;
     let bytes = serde_json::to_vec(state)
@@ -4489,6 +4556,7 @@ fn installed_version_directory(
     }
 }
 
+#[cfg(desktop)]
 fn remove_development_snapshot(plugin_parent: &Path, content_hash: &str) {
     if validate_sha256(content_hash, "Development snapshot digest").is_err() {
         return;
@@ -4516,6 +4584,7 @@ fn developer_mode_enabled(app: &AppHandle) -> PluginResult<bool> {
         .unwrap_or(false))
 }
 
+#[cfg(desktop)]
 fn ensure_source_compatible(
     state: &PluginStateFile,
     plugin_id: &str,
@@ -4536,6 +4605,7 @@ fn ensure_source_compatible(
     Ok(())
 }
 
+#[cfg(desktop)]
 fn ensure_marketplace_publisher_continuity(
     state: &PluginStateFile,
     plugin_id: &str,
@@ -4565,6 +4635,7 @@ fn ensure_marketplace_publisher_continuity(
     Ok(())
 }
 
+#[cfg(desktop)]
 fn installed_plugin_view(state: &InstalledPluginState) -> PluginResult<InstalledPlugin> {
     let active = state.versions.get(&state.active_version).ok_or_else(|| {
         plugin_error("InvalidState", "Active plugin version is missing from plugin state")
@@ -4586,6 +4657,7 @@ fn installed_plugin_view(state: &InstalledPluginState) -> PluginResult<Installed
     })
 }
 
+#[cfg(desktop)]
 fn installation_changes(
     state: &PluginStateFile,
     manifest: &PluginManifestV1,
@@ -4603,6 +4675,7 @@ fn installation_changes(
     (replaced_version, permissions_changed)
 }
 
+#[cfg(desktop)]
 fn activate_prepared_package(
     app: &AppHandle,
     mut state: PluginStateFile,
@@ -5471,6 +5544,9 @@ pub fn restore_plugin_user_data(app: &AppHandle, source: &Path, recovered_worksp
     }
     let mut document = envelope.get("data").and_then(Value::as_object).cloned()
         .ok_or_else(|| "Missing plugin backup data".to_string())?;
+    if serde_json::to_vec(&document).map_err(|error| error.to_string())?.len() > MAX_PLUGIN_STORAGE_FILE_BYTES {
+        return Err("Persistent plugin data exceeds its file size limit".to_string());
+    }
     let manager = app.state::<PluginManager>();
     let _guard = manager.storage_lock.try_lock()
         .map_err(|_| "Plugin data is busy; retry the restore".to_string())?;
@@ -5503,6 +5579,29 @@ pub fn restore_plugin_user_data(app: &AppHandle, source: &Path, recovered_worksp
     let path = plugin_data_root(app).map_err(|error| error.message)?.join(PLUGIN_STORAGE_FILE);
     save_plugin_document(&path, &document, MAX_PLUGIN_STORAGE_FILE_BYTES, validate_storage_document)
         .map_err(|error| error.message)
+}
+
+#[tauri::command]
+pub async fn plugin_vector_storage(
+    app: AppHandle,
+    manager: TauriState<'_, PluginManager>,
+    databases: TauriState<'_, tauri_plugin_sql::DbInstances>,
+    plugin_id: String,
+    workspace: String,
+    publisher: String,
+    operation: crate::vector_search::PluginVectorOperation,
+) -> PluginResult<Value> {
+    if !is_valid_plugin_id(&plugin_id) || workspace.is_empty() || publisher.is_empty() {
+        return Err(plugin_error("InvalidPath", "Missing vector storage scope"));
+    }
+    let _guard = manager.storage_lock.lock().await;
+    if !load_plugin_state(&app)?.plugins.contains_key(&plugin_id) {
+        return Err(plugin_error("NotFound", "Plugin is no longer installed"));
+    }
+    // The broker supplies both identifiers. Never store the development path in note.db.
+    let scope = sha256_hex(serde_json::json!([workspace, publisher]).to_string().as_bytes());
+    crate::vector_search::plugin_vectors(&databases, &plugin_id, &scope, operation).await
+        .map_err(|code| plugin_error(code, "Unable to access private plugin vectors"))
 }
 
 #[tauri::command]
@@ -5568,6 +5667,7 @@ pub async fn plugin_storage_remove(
     Ok(())
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn plugin_list_installed(app: AppHandle) -> PluginResult<Vec<InstalledPlugin>> {
     let state = load_plugin_state(&app)?;
@@ -5578,6 +5678,7 @@ pub fn plugin_list_installed(app: AppHandle) -> PluginResult<Vec<InstalledPlugin
         .collect()
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn plugin_fetch_market(
     app: AppHandle,
@@ -5588,6 +5689,7 @@ pub async fn plugin_fetch_market(
     fetch_market_catalog(&app, force.unwrap_or(false)).await
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn plugin_fetch_market_statistics(
     app: AppHandle,
@@ -5598,6 +5700,7 @@ pub async fn plugin_fetch_market_statistics(
     fetch_market_statistics(&app, force.unwrap_or(false)).await
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn plugin_install_market(
     app: AppHandle,
@@ -5675,11 +5778,12 @@ pub fn plugin_development_revision(app: AppHandle, plugin_id: String) -> PluginR
     let installed_integrity = ensure_development_source_file(&installed_root, "integrity.json")?;
     let installed_bytes = read_limited_file(&installed_integrity, 1_048_576, "installed integrity manifest")?;
     Ok(serde_json::json!({
-        "source": format!("{:x}", Sha256::digest(&bytes)),
-        "installed": format!("{:x}", Sha256::digest(&installed_bytes)),
+        "source": hex::encode(Sha256::digest(&bytes)),
+        "installed": hex::encode(Sha256::digest(&installed_bytes)),
     }))
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn plugin_import_local(
     app: AppHandle,
@@ -5767,6 +5871,7 @@ pub async fn plugin_import_local(
     })
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn plugin_rollback(
     app: AppHandle,
@@ -5809,6 +5914,7 @@ pub async fn plugin_rollback(
     )
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn plugin_confirm_activation(
     app: AppHandle,
@@ -5845,6 +5951,7 @@ pub async fn plugin_confirm_activation(
     )
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn plugin_uninstall(
     app: AppHandle,
@@ -5905,6 +6012,7 @@ pub async fn plugin_uninstall(
     })
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn plugin_read_entry(
     app: AppHandle,
@@ -5935,6 +6043,7 @@ pub fn plugin_read_entry(
     Ok(code)
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn plugin_read_locale(
     app: AppHandle,
@@ -5985,6 +6094,7 @@ pub fn plugin_read_locale(
     Ok(Some(messages))
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn plugin_read_usage(
     app: AppHandle,
@@ -6012,8 +6122,11 @@ pub fn plugin_read_usage(
     Ok(None)
 }
 
+#[cfg(desktop)]
 async fn remove_plugin_data(app: &AppHandle, manager: &PluginManager, plugin_id: &str) -> PluginResult<()> {
     let _guard = manager.storage_lock.lock().await;
+    let vector_warning = crate::vector_search::remove_plugin_vectors(&app.state::<tauri_plugin_sql::DbInstances>(), plugin_id)
+        .await.err().map(|_| plugin_error("RuntimeFailure", "Unable to clear private plugin vectors"));
     let (path, mut document) = load_owned_plugin_document(
         app, PLUGIN_STORAGE_FILE, PLUGIN_DATA_STORE_PATH,
         MAX_PLUGIN_STORAGE_FILE_BYTES, validate_storage_document,
@@ -6025,7 +6138,7 @@ async fn remove_plugin_data(app: &AppHandle, manager: &PluginManager, plugin_id:
     let mut retained_copy_warning = remove_plugin_recovery_copies(
         app, plugin_id, PLUGIN_DATA_STORE_PATH, PLUGIN_STORAGE_FILE,
         MAX_PLUGIN_STORAGE_FILE_BYTES, validate_storage_document, remove_storage_namespace,
-    ).err();
+    ).err().or(vector_warning);
     {
         // The host-state paths are separate from KV storage. Only legacy and
         // diagnostic copies are scrubbed here; the active document is changed
@@ -6098,12 +6211,14 @@ async fn remove_plugin_data(app: &AppHandle, manager: &PluginManager, plugin_id:
     retained_copy_warning.map_or(Ok(()), Err)
 }
 
+#[cfg(desktop)]
 fn remove_storage_namespace(document: &mut JsonMap<String, Value>, plugin_id: &str) -> bool {
     let previous_length = document.len();
     document.retain(|key, _| !plugin_storage_key_belongs_to(key, plugin_id));
     document.len() != previous_length
 }
 
+#[cfg(desktop)]
 fn remove_host_state_namespace(document: &mut JsonMap<String, Value>, plugin_id: &str) -> bool {
     let Some(state) = document.get_mut(PLUGIN_HOST_STATE_KEY).and_then(Value::as_object_mut) else {
         return false;
@@ -6126,6 +6241,7 @@ fn remove_host_state_namespace(document: &mut JsonMap<String, Value>, plugin_id:
     changed
 }
 
+#[cfg(desktop)]
 fn remove_plugin_recovery_copies(
     app: &AppHandle,
     plugin_id: &str,
@@ -6250,6 +6366,7 @@ fn plugin_storage_key_belongs_to(key: &str, plugin_id: &str) -> bool {
         .is_some_and(|(stored_plugin_id, _)| stored_plugin_id == plugin_id)
 }
 
+#[cfg(desktop)]
 fn remove_owned_path_if_exists(path: &Path) -> PluginResult<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -6744,7 +6861,7 @@ pub async fn plugin_list_workspace_notes(
     cursor: Option<String>,
 ) -> PluginResult<PluginNoteList> {
     let root = canonical_workspace_root(&workspace_root)?;
-    let workspace = format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()));
+    let workspace = hex::encode(Sha256::digest(root.to_string_lossy().as_bytes()));
     let mut after = match cursor {
         Some(value) => {
             if value.len() > 8192 { return Err(plugin_error("InvalidPath", "Invalid note cursor")); }
@@ -7053,14 +7170,88 @@ fn plugin_network_ip_is_global(ip: IpAddr) -> bool {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginCredential {
+    workspace: String,
+    plugin_id: String,
+    publisher: String,
+    alias: String,
+    origin: String,
+}
+
+fn valid_credential_alias(alias: &str) -> bool {
+    !alias.is_empty() && alias.len() <= 64
+        && alias.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+// Only trusted host code calls these commands. No IPC method returns the secret.
+async fn plugin_secret(
+    app: &AppHandle, reference: PluginCredential, action: &str, secret: Option<String>,
+) -> PluginResult<Option<String>> {
+    let origin = Url::parse(&reference.origin)
+        .map_err(|_| plugin_error("InvalidPath", "Invalid credential origin"))?;
+    if origin.scheme() != "https" || origin.origin().ascii_serialization() != reference.origin
+        || !valid_credential_alias(&reference.alias)
+        || reference.workspace.is_empty() || reference.plugin_id.is_empty() || reference.publisher.is_empty()
+    {
+        return Err(plugin_error("InvalidPath", "Invalid credential binding"));
+    }
+    if action == "set" && !secret.as_ref().is_some_and(|s| !s.is_empty() && s.len() <= 4096 && s.bytes().all(|b| b.is_ascii_graphic())) {
+        return Err(plugin_error("InvalidPath", "Invalid service credential"));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        let identity = serde_json::json!([reference.workspace, reference.plugin_id, reference.publisher, reference.alias, reference.origin]);
+        let account = sha256_hex(identity.to_string().as_bytes());
+        let service = format!("{}.plugins", app.config().identifier);
+        let action = action.to_owned();
+        let unavailable = || plugin_error("UnavailableOnPlatform", "System credential store unavailable");
+        return tauri::async_runtime::spawn_blocking(move || {
+            let entry = keyring::Entry::new(&service, &account)?;
+            match action.as_str() {
+                "set" => entry.set_password(secret.as_deref().unwrap_or_default()).map(|_| None),
+                "delete" => match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(error) => Err(error),
+                },
+                _ => match entry.get_password() {
+                    Ok(value) => Ok(Some(value)),
+                    Err(keyring::Error::NoEntry) => Ok(None),
+                    Err(error) => Err(error),
+                },
+            }
+        }).await.map_err(|_| unavailable())?.map_err(|_| unavailable());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    Err(plugin_error("UnavailableOnPlatform", "Credentials require a desktop host"))
+}
+
+#[tauri::command]
+pub async fn plugin_credential(
+    app: AppHandle, reference: PluginCredential, action: String, secret: Option<String>,
+) -> PluginResult<bool> {
+    if !matches!(action.as_str(), "status" | "set" | "delete") {
+        return Err(plugin_error("PermissionDenied", "Unknown credential operation"));
+    }
+    let value = plugin_secret(&app, reference, &action, secret).await?;
+    Ok(action == "set" || value.is_some())
+}
+
 #[tauri::command]
 pub async fn plugin_network_fetch(
+    app: AppHandle,
+    credential: Option<PluginCredential>,
+    credential_scheme: Option<String>,
     url: String,
     method: String,
     headers: BTreeMap<String, String>,
     body: Option<String>,
     timeout_ms: u64,
 ) -> PluginResult<PluginNetworkResponse> {
+    if credential_scheme.is_some() && credential.is_none() {
+        return Err(plugin_error("InvalidPath", "A credential scheme requires a credential"));
+    }
     let parsed = Url::parse(&url).map_err(|_| plugin_error("InvalidPath", "Network URL is invalid"))?;
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some()
@@ -7116,7 +7307,25 @@ pub async fn plugin_network_fetch(
             // first (often IPv6) address is unreachable. No address is re-resolved.
             .resolve_to_addrs(&host, &addresses)
             .build().map_err(|_| plugin_error("RuntimeFailure", "Unable to initialize network client"))?;
+        let origin = parsed.origin().ascii_serialization();
         let mut request = client.request(method, parsed);
+        if let Some(reference) = credential {
+            if reference.origin != origin || headers.keys().any(|h| h.eq_ignore_ascii_case("authorization")) {
+                return Err(plugin_error("PermissionDenied", "Credential origin or authorization header conflict"));
+            }
+            let token = plugin_secret(&app, reference, "status", None).await?
+                .ok_or_else(|| plugin_error("PermissionDenied", "Configure the service credential first"))?;
+            request = match credential_scheme.as_deref().unwrap_or("Bearer") {
+                "Bearer" => request.bearer_auth(token),
+                "Token" => {
+                    let mut value = reqwest::header::HeaderValue::from_bytes(format!("Token {token}").as_bytes())
+                        .map_err(|_| plugin_error("InvalidPath", "Invalid credential"))?;
+                    value.set_sensitive(true);
+                    request.header(reqwest::header::AUTHORIZATION, value)
+                }
+                _ => return Err(plugin_error("InvalidPath", "Unsupported credential scheme")),
+            };
+        }
         for (name, value) in headers {
             if name.len() > 100 || value.len() > 8_192 {
                 return Err(plugin_error("QuotaExceeded", "Network header is too large"));
@@ -7284,7 +7493,8 @@ fn validate_resources(manifest: &PluginManifestV1, root: &Path, files: &BTreeMap
         if manifest.entry.is_empty() { return Err(invalid()); }
         return Ok(());
     };
-    let object = resource_object(resources, &["themes", "languages", "fileIcons", "documentPreviews", "embeddedViews", "codeBlockRenderers"])?;
+    let object = resource_object(resources, &["themes", "languages", "fileIcons", "documentPreviews", "embeddedViews", "codeBlockRenderers", "codeLineDecorations"])?;
+    let mut line_setting = false;
     let mut count = 0;
     for (kind, values) in object {
         let items = values.as_array().ok_or_else(invalid)?;
@@ -7298,6 +7508,33 @@ fn validate_resources(manifest: &PluginManifestV1, root: &Path, files: &BTreeMap
                 if !id.as_bytes()[0].is_ascii_alphanumeric() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) || !ids.insert(id) { return Err(invalid()); }
             }
             match kind.as_str() {
+                "codeLineDecorations" => {
+                    resource_object(item, &["id", "name", "styles", "bracedStyle", "shortcut"])?;
+                    let identifier = |id: &Value| resource_extension(id)
+                        && id.as_str().is_some_and(|s| s.as_bytes()[0].is_ascii_lowercase());
+                    if !manifest.entry.is_empty() || !manifest.permissions.is_empty()
+                        || manifest.platforms.len() != 1 || !manifest.platforms.contains(&PluginPlatform::Desktop)
+                        || object.len() != 1 || items.len() != 1 || !identifier(&item["id"])
+                        || item.get("shortcut").is_some_and(|v| v.as_str() != Some("toggleHighlight"))
+                        || manifest.contributes.settings.len() != 1 { return Err(invalid()); }
+                    let setting = &manifest.contributes.settings[0];
+                    let options = setting.options.as_ref().ok_or_else(invalid)?;
+                    let styles = item["styles"].as_array().ok_or_else(invalid)?;
+                    if setting.setting_type != "select" || !(1..=12).contains(&styles.len())
+                        || styles.len() != options.len() { return Err(invalid()); }
+                    let mut names = BTreeSet::new();
+                    for (style, option) in styles.iter().zip(options) {
+                        resource_object(style, &["id", "background"])?;
+                        let color = resource_text(&style["background"], 7)?;
+                        if !identifier(&style["id"]) || style["id"].as_str() != Some(option.value.as_str())
+                            || !names.insert(option.value.as_str()) || color.len() != 7 || !color.starts_with('#')
+                            || !color[1..].bytes().all(|b| b.is_ascii_hexdigit()) { return Err(invalid()); }
+                    }
+                    if let Some(style) = item.get("bracedStyle") {
+                        if !names.contains(resource_text(style, 32)?) { return Err(invalid()); }
+                    }
+                    line_setting = true;
+                }
                 "themes" => {
                     resource_object(item, &["id", "name", "light", "dark"])?;
                     for mode in ["light", "dark"] {
@@ -7379,7 +7616,7 @@ fn validate_resources(manifest: &PluginManifestV1, root: &Path, files: &BTreeMap
     }
     if manifest.entry.is_empty() {
         if count == 0 || !manifest.activation_events.is_empty() || !manifest.contributes.commands.is_empty()
-            || !manifest.contributes.settings.is_empty() || !manifest.contributes.views.is_empty() || !manifest.contributes.menus.is_empty() || !manifest.contributes.status_bar.is_empty()
+            || (!line_setting && !manifest.contributes.settings.is_empty()) || !manifest.contributes.views.is_empty() || !manifest.contributes.menus.is_empty() || !manifest.contributes.status_bar.is_empty()
             || manifest.permissions.keys().any(|key| key != "attachments.read")
             || (resources.get("documentPreviews").and_then(Value::as_array).map(|x| x.is_empty()).unwrap_or(true) && !manifest.permissions.is_empty()) { return Err(invalid()); }
     }

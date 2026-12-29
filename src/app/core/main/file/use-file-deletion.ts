@@ -19,6 +19,7 @@ import {
 import { deleteSelfHostedWorkspacePath } from '@/lib/self-hosted-sync/files'
 import { supportsCloudFolderWorkspace } from '@/lib/sync/cloud-folder'
 import { deleteRemoteFile, getRemoteFileMetadata } from '@/lib/sync/remote-library'
+import { invalidateFileSyncProofs, getFileSyncProofKey, getFileSyncProof } from '@/lib/sync/file-sync-proof'
 import { getCurrentSyncContext } from '@/lib/sync/sync-context'
 import { getWorkspacePathMoveContext } from '@/lib/sync/workspace-path-moves'
 import { waitForPendingFileUploads } from '@/lib/sync/workspace-remote-write-guard'
@@ -26,6 +27,7 @@ import useArticleStore from '@/stores/article'
 import useFileDeletionStore from '@/stores/file-deletion'
 import useSettingStore from '@/stores/setting'
 import useSyncStore from '@/stores/sync'
+import { clearTransfers } from '@/stores/sync-activity'
 import type { CloudFolderConfig, SyncPlatform } from '@/types/sync'
 import { getSyncConfiguration } from './file-tree-action-policy'
 import {
@@ -39,6 +41,7 @@ import {
   deleteRemoteFolder,
   deleteVectorDocumentsByPaths,
 } from './folder-item/delete-folder-utils'
+import { forgetLastMove } from './file-moves'
 import { moveEntryToSystemTrash } from './system-trash'
 
 // Keep repeated shortcut/menu actions from opening multiple confirmation dialogs.
@@ -47,10 +50,12 @@ let deletionRequested = false
 export function useFileDeletion() {
   const t = useTranslations('article.file.context')
 
-  return useCallback(async (selection: FileSelectionEntry[]): Promise<void> => {
+  return useCallback(async (selection: FileSelectionEntry[], onSettled?: (failed: string[]) => void): Promise<void> => {
     const entries = getDeletionEntries(selection)
     if (entries.length === 0 || deletionRequested || useFileDeletionStore.getState().progress) return
     deletionRequested = true
+    const sidebar = isMobileDevice() ? null : document.getElementById('article-sidebar')
+    const fromSidebar = sidebar?.contains(document.activeElement) || document.activeElement?.closest('[role="menu"]')
 
     const workspacePath = useSettingStore.getState().workspacePath || ''
     const paths = entries.map(entry => entry.path)
@@ -104,7 +109,7 @@ export function useFileDeletion() {
         toast({ title: t('deleteEntriesBusy'), variant: 'destructive' })
         return
       }
-      const confirmed = await ask(t(hasRemote ? 'confirmDeleteEntriesWithRemote'
+      const confirmed = await ask(t(hasRemote ? isMobileDevice() ? 'confirmDeleteMobileRemote' : 'confirmDeleteEntriesWithRemote'
         : isMobileDevice() ? 'confirmDeleteEntriesPermanently' : 'confirmDeleteEntries', { count: entries.length }), {
         title: entries.length === 1 ? entries[0].name : t('deleteSelected', { count: entries.length }),
         kind: 'warning',
@@ -129,6 +134,7 @@ export function useFileDeletion() {
       if (!useFileDeletionStore.getState().begin(paths, workspacePath, hasRemote, workspaceRoot)) return
       started = true
 
+      forgetLastMove()
       const knownEntries = flattenFileTree(useArticleStore.getState().fileTree)
       const affectedPaths = new Set([
         ...paths,
@@ -186,8 +192,12 @@ export function useFileDeletion() {
                 const metadata = await getRemoteFileMetadata(entry.path, 'workspace', platform)
                 if (metadata) {
                   await assertContext()
-                  const condition = platform === 'cloudFolder' && cloudFolder?.provider !== 'oneDrive'
-                    ? undefined : { version: metadata.version }
+                  const receiptKey = await getFileSyncProofKey(entry.path, platform)
+                  const proof = receiptKey && await getFileSyncProof(receiptKey)
+                  if (!metadata.version || (proof && proof.version && metadata.version !== proof.version)) {
+                    throw new Error('SYNC_SWITCH_STALE')
+                  }
+                  const condition = { version: metadata.version }
                   if (!await deleteRemoteFile(entry.path, 'workspace', condition, platform, assertContext)) {
                     throw new Error('Remote file deletion failed')
                   }
@@ -201,6 +211,9 @@ export function useFileDeletion() {
               useArticleStore.getState().setFileTree(tree)
             }
             await assertContext()
+            if (!nativeCloudFolder && platform !== 'local') {
+              await invalidateFileSyncProofs(entry.path, platform, await getFileSyncProofKey('', platform), affectedPaths)
+            }
             await runEditorPathWriteTransaction(entry.path, async () => {
               await assertContext()
               await moveEntryToSystemTrash(entry.path, workspaceRoot)
@@ -209,6 +222,7 @@ export function useFileDeletion() {
           }
 
           await assertContext()
+          clearTransfers(entry.path)
           useArticleStore.getState().removeLocalEntry(entry.path)
           for (const path of affectedPaths) {
             if (activeEditorPathIsAffected(path, entry.path, workspaceRoot)) markEditorPathMutation(path, workspaceRoot)
@@ -264,13 +278,20 @@ export function useFileDeletion() {
       }
       const failedPaths = failedEntries.map(entry => entry.path)
       useArticleStore.getState().setSelectedFilePaths(failedPaths)
+      onSettled?.(failedPaths)
       toast({
+        mobile: true,
         title: failedEntries.length > 0
           ? completed > 0 ? t('deleteEntriesResult', { deleted: completed, failed: failedEntries.length })
             : t('deleteEntriesFailed')
           : t(nativeCloudFolder ? 'deleteEntriesCloudFolder'
             : queued > 0 ? 'deleteEntriesQueued' : 'deleteEntriesSuccess', { count: completed }),
-        description: remoteFailed ? t('deleteEntriesRemoteFailed') : undefined,
+        description: [
+          remoteFailed ? t('deleteEntriesRemoteFailed') : '',
+          !isMobileDevice() && deletedPaths.some(path => entries.some(entry => entry.isLocale && entry.path === path))
+            ? t(hasRemote ? 'restoreLocalWithRemote' : 'restoreLocal') : '',
+          ...failedEntries.slice(0, 4).map(entry => entry.path),
+        ].filter(Boolean).join(' · ') || undefined,
         variant: failedEntries.length > 0 ? 'destructive' : undefined,
       })
     } catch (error) {
@@ -279,6 +300,9 @@ export function useFileDeletion() {
     } finally {
       unlock?.()
       if (started) useFileDeletionStore.getState().finish()
+      if (fromSidebar && sidebar) requestAnimationFrame(() => {
+        if (document.activeElement === document.body && sidebar.isConnected) sidebar.focus({ preventScroll: true })
+      })
       deletionRequested = false
     }
   }, [t])

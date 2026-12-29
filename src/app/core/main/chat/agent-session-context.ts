@@ -1,5 +1,9 @@
 import { readTextFile } from '@tauri-apps/plugin-fs'
 import useChatStore from '@/stores/chat'
+import useSettingStore from '@/stores/setting'
+import type { AgentOnboardingAttempt } from '@/stores/desktop-onboarding'
+import type { Chat } from '@/db/chats'
+import type { ScheduledTurn } from '@/lib/chat-schedule/turn'
 import { getFilePathOptions, getWorkspacePath } from '@/lib/workspace'
 import { isLinkedFolder, type LinkedResource, type MarkdownFile } from '@/lib/files'
 import type { RuntimeChatAttachment } from '@/lib/chat-attachments'
@@ -51,6 +55,9 @@ export interface AgentQuoteData {
 }
 
 export interface AgentRequestSnapshot {
+  scheduled?: ScheduledTurn
+  savedTask?: Chat
+  onboardingAttempt?: AgentOnboardingAttempt
   reasoningOverride?: ChatReasoningOverride | null
   inputValue: string
   requestText: string
@@ -61,11 +68,13 @@ export interface AgentRequestSnapshot {
   quoteData: AgentQuoteData | null
   canvasSelectionContext: CanvasSelectionContext | null
   selectedSkillIds: string[]
+  selectedMcpServerIds?: Promise<string[]>
   mentionedFiles: MarkdownFile[]
   mentionedRecords: AgentQuoteData[]
   mentionedCanvases: CanvasSelectionContext[]
   browserTabId: string | null
-  browserPageContext: string
+  browserPageContext: string | Promise<string>
+  pluginContext?: () => Promise<string>
 }
 
 export function getContextualArticleSnapshot(articleState: {
@@ -73,7 +82,7 @@ export function getContextualArticleSnapshot(articleState: {
   currentArticle: string
 }, isMobile: boolean) {
   const mobileContexts = useChatStore.getState().mobileActiveContexts
-  const includeArticle = !isMobile || Boolean(mobileContexts.articlePath)
+  const includeArticle = useSettingStore.getState().autoLinkOpenContent && (!isMobile || Boolean(mobileContexts.articlePath))
   return {
     activeFilePath: includeArticle ? articleState.activeFilePath : '',
     currentArticle: includeArticle ? articleState.currentArticle : '',
@@ -151,6 +160,10 @@ export async function buildMentionedContext(input: {
   }
 
   for (const record of input.records) {
+    if (record.articlePath.startsWith('conversation:')) {
+      context += ['## 用户引用的历史对话片段', record.fileName, '', record.fullContent, ''].join('\n')
+      continue
+    }
     context += ['## 用户通过 @ 关联的记录', `记录：${record.fileName}`, '', record.fullContent, ''].join('\n')
   }
 
@@ -192,7 +205,7 @@ export async function buildAgentSteeringContext(request: AgentRequestSnapshot, i
   }
 
   context += buildCanvasSelectionContext(request.canvasSelectionContext)
-  context += request.browserPageContext
+  context += await request.browserPageContext
   context += await buildMentionedContext({
     files: request.mentionedFiles,
     records: request.mentionedRecords,

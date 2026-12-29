@@ -1,16 +1,21 @@
 'use client'
 
 import { create } from 'zustand'
+import { estimateSwitch, type SyncEstimate } from '@/lib/sync/sync-progress'
+import { supportsSelfHostedSync } from '@/lib/check'
 import { Store } from '@tauri-apps/plugin-store'
 import useSettingStore from './setting'
 import useSyncStore from './sync'
+import { recordSwitchOutcome } from './sync-activity'
 import emitter from '@/lib/emitter'
 import { inspectSyncEngineSwitch, pauseSyncEngine, type SyncEngineSwitchReview } from '@/lib/sync/engine-switch'
 import { finishAutoDataSyncRepositoryChange, prepareAutoDataSyncForRepositoryChange } from '@/lib/sync/auto-data-sync-queue'
 import {
-  targetIdentity, restorePlatformSwitchBackup, inspectPlatformSwitchPlan, disposePlatformSwitchPlan, revalidatePlatformSwitchPlan, backupPlatformSwitchPlan, executePlatformSwitchPlan, preparePlatformSwitchDecision,
+  SwitchFileBatchError, canCombineSwitchPlan, targetIdentity, restorePlatformSwitchBackup, inspectPlatformSwitchPlan, disposePlatformSwitchPlan, revalidatePlatformSwitchPlan, backupPlatformSwitchPlan, executePlatformSwitchPlan, preparePlatformSwitchDecision,
   type PlatformSwitchPlan, type SwitchModule, type SwitchOperationProgress, type SwitchResolution, type SwitchStrategy,
 } from '@/lib/sync/platform-switch-plan'
+import { createRestoreFiles, type RestoreFileIssue } from '@/lib/sync/remote-restore-files'
+import type { GitTreeCache } from '@/lib/sync/remote-library'
 import { getSyncPushQueue } from '@/lib/sync/sync-push-queue'
 import { SYNC_PLATFORMS, type SyncPlatform, type CloudFolderConfig } from '@/types/sync'
 import { restoreInterruptedPrimaryPlatform, type PlatformSwitchRecovery } from '@/lib/sync/platform-switch-recovery'
@@ -21,11 +26,17 @@ import { syncStaleError, withSyncStaleContext, type SyncStaleDetails } from '@/l
 
 type SwitchStep = 'local' | 'currentRemote' | 'nextRemote' | 'review' | 'confirm' | 'preparing' | 'saving' | 'starting' | 'reconciling' | 'error' | 'cancelled' | 'completed'
 interface PlatformSwitchState {
+  detailRequest: number
+  restoreRemote: boolean
+  fileIssue: RestoreFileIssue | null
+  failedFiles: SwitchFileBatchError['failures']
+  ignoredFiles: string[]
   platform: SyncPlatform | null
   step: SwitchStep
   failedStep: SwitchStep | null
   review: SyncEngineSwitchReview | null
   plan: PlatformSwitchPlan | null
+  estimate: SyncEstimate | null
   progress: SwitchOperationProgress | null
   error: string | null
   listing: { path: string; files: number } | null
@@ -44,12 +55,23 @@ interface PlatformSwitchState {
   skipped: boolean
 }
 const initialState: PlatformSwitchState = {
-  platform: null, step: 'local', failedStep: null, review: null, plan: null, progress: null, error: null,
+  detailRequest: 0,
+  restoreRemote: false, fileIssue: null, ignoredFiles: [], failedFiles: [],
+  platform: null, step: 'local', failedStep: null, review: null, plan: null, estimate: null, progress: null, error: null,
   listing: null, strategy: null, selected: [], resolutions: {}, automatic: false, mutated: false, backupPath: null, selfHostedBackupPath: null, selfHostedSafetyBackupPath: null, recoveringSelfHostedBackup: false, recovered: false, cancelRequested: false, cancelledHidden: false, skipped: false,
 }
 export const usePlatformSwitchStore = create<PlatformSwitchState>(() => initialState)
+
+interface SelfHostedSetupReturn {
+  profileId?: string
+  intent: 'setup' | 'login' | 'connection'
+}
+
+export const useSelfHostedSetupReturnStore = create<{ request: SelfHostedSetupReturn | null }>(() => ({ request: null }))
+
 interface Decision { strategy: SwitchStrategy; selected: SwitchModule[]; resolutions: Record<string, SwitchResolution> }
 let reviewDecision: ((decision: Decision | null) => void) | null = null
+let returnAfterCancellation: SelfHostedSetupReturn | null = null
 let running = false
 let cancelling = false
 let dismissing = false
@@ -122,7 +144,7 @@ async function releaseSync(cancelled = false) {
   const resume = cancelled && !recovery && inspectionContext?.method === settings.primaryBackupMethod && inspectionContext?.workspace === settings.workspacePath
   getSyncPushQueue().finishWorkspaceSwitch(resume)
   inspectionContext = null
-  await finishAutoDataSyncRepositoryChange(resume ? 'auto' : 'deferred')
+  await finishAutoDataSyncRepositoryChange(resume ? 'resume' : 'deferred')
   // The durable marker also covers the interval before the UI records an
   // explicit skip. Collaboration may resume only after a verified commit or
   // a clean cancellation has removed that marker.
@@ -143,7 +165,12 @@ export async function restorePlatformSwitchRecovery() {
     if (running || cancelling || dismissing || usePlatformSwitchStore.getState().platform) return
     if (primary && SYNC_PLATFORMS.includes(primary)) useSettingStore.setState({ primaryBackupMethod: primary })
     pauseSyncEngine('selfHosted')
-    usePlatformSwitchStore.setState({ ...initialState, platform: saved.platform,
+    if (saved.selfHostedActivation) {
+      const { profileId, previousId } = saved.selfHostedActivation
+      const { restoreReviewedProfile } = await import('@/lib/self-hosted-sync/profile')
+      await restoreReviewedProfile(profileId, previousId)
+    }
+    usePlatformSwitchStore.setState({ ...initialState, platform: saved.platform, restoreRemote: Boolean(saved.restoreRemote),
       step: saved.resolution === 'skipped' ? 'completed' : saved.resolution === 'cancelled' ? 'cancelled' : 'error',
       mutated: saved.mutated ?? (Boolean(saved.backupPath) || !saved.workspaceSetup), backupPath: saved.backupPath || null, selfHostedBackupPath: saved.selfHostedBackupPath || null,
       selfHostedSafetyBackupPath: saved.selfHostedSafetyBackupPath || null,
@@ -208,6 +235,11 @@ export async function dismissPlatformSwitch() {
     }
   } finally { dismissing = false }
 }
+export function showPlatformSwitchDetails() {
+  if (!usePlatformSwitchStore.getState().platform) return
+  usePlatformSwitchStore.setState(state => ({ detailRequest: state.detailRequest + 1, cancelledHidden: false }))
+}
+
 export function setPlatformSwitchRecoveryVisible(visible: boolean) {
   const state = usePlatformSwitchStore.getState()
   if (state.platform && state.step === 'cancelled') usePlatformSwitchStore.setState({ cancelledHidden: !visible })
@@ -216,11 +248,12 @@ export function choosePlatformSwitchStrategy(strategy: SwitchStrategy) {
   const state = usePlatformSwitchStore.getState()
   if (state.step !== 'review' || !state.selected.length || !['merge', 'local', 'remote'].includes(strategy)) return
   if (state.platform === 'selfHosted' && !state.review?.selfHostedPreview) return
-  if (strategy === 'remote' && state.plan?.unavailableModules.some(module => state.selected.includes(module))) return
+  if (strategy !== 'local' && state.plan?.unavailableModules.some(module => state.selected.includes(module))) return
   usePlatformSwitchStore.setState({ strategy, step: 'confirm' })
 }
 export function editPlatformSwitchChoice() {
-  if (usePlatformSwitchStore.getState().step === 'confirm') usePlatformSwitchStore.setState({ step: 'review' })
+  const { step, restoreRemote } = usePlatformSwitchStore.getState()
+  if (!restoreRemote && step === 'confirm') usePlatformSwitchStore.setState({ step: 'review' })
 }
 export function selectPlatformSwitchModule(module: SwitchModule, enabled: boolean) {
   const state = usePlatformSwitchStore.getState()
@@ -235,23 +268,38 @@ export function selectPlatformSwitchModule(module: SwitchModule, enabled: boolea
   for (const id of group) {
     if (enabled && state.plan?.available.includes(id)) selected.add(id); else selected.delete(id)
   }
-  usePlatformSwitchStore.setState({ selected: [...selected], resolutions: {} })
+  usePlatformSwitchStore.setState({ selected: [...selected] })
 }
 export function resolvePlatformSwitchConflict(id: string, resolution: SwitchResolution) {
   const state = usePlatformSwitchStore.getState()
   const conflict = state.plan?.conflicts.find(item => item.id === id)
-  if (state.step !== 'confirm' || !conflict || (resolution === 'both' && !conflict.allowBoth)) return
+  if (state.step !== 'review' || !conflict || (resolution === 'both' && !conflict.allowBoth)) return
   usePlatformSwitchStore.setState({ resolutions: { ...state.resolutions, [id]: resolution } })
 }
+export function resolveSelectedSwitchConflicts(resolution: SwitchResolution) {
+  const state = usePlatformSwitchStore.getState()
+  if (state.step !== 'review' || !state.plan) return
+  const resolutions = { ...state.resolutions }
+  for (const item of state.plan.conflicts) {
+    if (state.selected.includes(item.module) && (resolution !== 'both' || item.allowBoth)) resolutions[item.id] = resolution
+  }
+  usePlatformSwitchStore.setState({ resolutions })
+}
+
 export function confirmPlatformSwitch() {
   const { step, strategy, selected, resolutions, plan, platform, review } = usePlatformSwitchStore.getState()
   if (step !== 'confirm' || !strategy || !selected.length) return
   if (platform === 'selfHosted' && !review?.selfHostedPreview) return
-  if (strategy === 'merge' && plan?.conflicts.some(item => selected.includes(item.module) && !resolutions[item.id])) return
+  if (strategy !== 'local' && plan?.unavailableModules.some(module => selected.includes(module))) return
+  if (strategy === 'merge' && plan?.conflicts.some(item => selected.includes(item.module)
+    && (!resolutions[item.id] || (resolutions[item.id] === 'both' && !item.allowBoth)))) return
   const decide = reviewDecision
   if (!decide) return
   reviewDecision = null
-  usePlatformSwitchStore.setState({ step: 'preparing' })
+  usePlatformSwitchStore.setState(state => ({
+    step: 'preparing', progress: null,
+    estimate: estimateSwitch(state.estimate, { phase: 'backup', current: 0, total: 0 }),
+  }))
   decide({ strategy, selected, resolutions })
 }
 let progressReportedAt = 0
@@ -261,14 +309,15 @@ const progress = (value: SwitchOperationProgress) => {
   const context = `${value.phase}:${value.source}:${value.kind}:${value.module}:${value.startupTask}`
   const now = Date.now()
   const previous = usePlatformSwitchStore.getState().progress
-  const changedItem = value.kind === 'item' && value.path !== previous?.path
+  const changedItem = value.kind === 'item' && value.totalBytes === undefined && value.path !== previous?.path
   const changedDocument = Boolean(value.documentProgress) !== Boolean(previous?.documentProgress)
   const completedDocument = value.documentProgress && value.documentProgress.current === value.documentProgress.total
   const incomplete = value.total === 0 || value.current < value.total
   if (context === progressContext && incomplete && !changedItem && !changedDocument && !completedDocument && now - progressReportedAt < 100) return
   progressContext = context
   progressReportedAt = now
-  usePlatformSwitchStore.setState({ progress: value, step: value.phase === 'start' ? 'starting'
+  const estimate = estimateSwitch(usePlatformSwitchStore.getState().estimate, value)
+  usePlatformSwitchStore.setState({ estimate, progress: value, step: value.phase === 'start' ? 'starting'
     : value.phase === 'list' || value.phase === 'scan' || value.phase === 'compare' ? (value.source === 'local' ? 'local' : 'nextRemote') : 'reconciling' })
 }
 async function clearCancelledPlatformSwitch(store: Store, recovery: PlatformSwitchRecovery | null | undefined) {
@@ -317,6 +366,7 @@ export async function cancelPlatformSwitch() {
   if (state.selfHostedSafetyBackupPath) return
   if (running) {
     usePlatformSwitchStore.setState({ cancelRequested: true, cancelledHidden: true })
+    state.fileIssue?.resolve('cancel')
     if (state.platform === 'selfHosted' || useSettingStore.getState().primaryBackupMethod === 'selfHosted') {
       await import('@/lib/self-hosted-sync/client').then(module => module.cancelSelfHostedRequests())
     }
@@ -344,6 +394,31 @@ export async function cancelPlatformSwitch() {
     usePlatformSwitchStore.setState({ cancelRequested: false })
   }
 }
+
+export async function returnToSelfHostedSetup(intent: SelfHostedSetupReturn['intent']) {
+  const state = usePlatformSwitchStore.getState()
+  if (state.platform !== 'selfHosted' || state.mutated || state.cancelRequested || state.selfHostedSafetyBackupPath
+    || !['review', 'confirm', 'error', 'cancelled'].includes(state.step) || returnAfterCancellation) return
+  const request = { intent, profileId: state.review?.selfHostedPreview?.profileId }
+  try {
+    if (!request.profileId) request.profileId = await (await Store.load('store.json')).get<string>('selfHostedConnectionReviewProfileId') ?? undefined
+    const current = usePlatformSwitchStore.getState()
+    if (current.platform !== state.platform || current.step !== state.step || current.review !== state.review
+      || current.mutated || current.cancelRequested || current.selfHostedSafetyBackupPath
+      || cancelling || dismissing || returnAfterCancellation) return
+    if (running) {
+      returnAfterCancellation = request
+      await cancelPlatformSwitch()
+      return
+    }
+    await cancelPlatformSwitch()
+    if (!usePlatformSwitchStore.getState().platform) useSelfHostedSetupReturnStore.setState({ request })
+  } catch (error) {
+    if (returnAfterCancellation === request) returnAfterCancellation = null
+    usePlatformSwitchStore.setState({ step: 'error', error: sanitizeSyncErrorMessage(error) })
+  }
+}
+
 export function cancelPlatformSwitchInspection() { void cancelPlatformSwitch() }
 async function reconcileSelfHosted() {
   const { getSelfHostedSyncRuntime } = await import('@/lib/self-hosted-sync/runtime')
@@ -365,7 +440,7 @@ async function reconcileSelfHosted() {
     if (!useSyncStore.getState().selfHostedRuntimeReady) throw new Error('Self-hosted sync is not ready')
   } finally { unsubscribe(); emitter.off('sync-engine-completed', completed) }
 }
-async function prepareSelfHostedLocalEditors() {
+async function prepareLocalEditors() {
   const canvases = (await import('./canvas')).default
   const canvasState = canvases.getState()
   for (const [id, document] of Object.entries(canvasState.documents)) {
@@ -407,37 +482,62 @@ async function refreshSelfHostedSwitchStores(replacedLocal: boolean, replacedCan
     .catch(error => console.warn('[self-hosted-sync] Knowledge index refresh failed after platform switch', error))
 }
 function completeSwitch() {
+  const { plan, selected, ignoredFiles } = usePlatformSwitchStore.getState()
+  // Publish only after verification, activation and the queue's activity reset.
+  if (plan && selected.length) recordSwitchOutcome(ignoredFiles.length)
   usePlatformSwitchStore.setState({ step: 'completed', error: null, cancelRequested: false, skipped: false })
-  hideTimer = setTimeout(() => { usePlatformSwitchStore.setState(initialState); hideTimer = null }, 1800)
+  if (!ignoredFiles.length) {
+    hideTimer = setTimeout(() => { usePlatformSwitchStore.setState(initialState); hideTimer = null }, 1800)
+  }
 }
-export function holdPlatformSwitchCompletion() {
-  if (usePlatformSwitchStore.getState().step !== 'completed') return
-  if (hideTimer) clearTimeout(hideTimer)
-  hideTimer = null
+export interface PlatformSwitchStartOptions {
+  restoreRemote?: boolean
+  // Only a user-initiated Start Sync opts into the additive fast path.
+  useRecommended?: boolean
+  isActive?: () => boolean
 }
-export async function reviewSelfHostedConnection(): Promise<boolean> {
+
+export async function reviewSelfHostedConnection(options: PlatformSwitchStartOptions = {}): Promise<boolean> {
+  if (!supportsSelfHostedSync()) return false
+  if (options.isActive?.() === false) return false
   await restorePlatformSwitchRecovery()
+  if (options.isActive?.() === false) return false
   const { retrySecureStorageAccess } = await import('@/lib/self-hosted-sync/profile')
   await retrySecureStorageAccess()
-  const state = usePlatformSwitchStore.getState()
-  const database = await import('@/db').then(module => module.getDb())
-  const profiles = await database.select<Array<{ id: string }>>("select id from self_hosted_sync_profiles where state = 'connected' order by updated_at desc limit 1")
-  if (!profiles[0]) throw new Error('SELF_HOSTED_PREVIEW_CONNECTION_REQUIRED')
-  const { requireConnectionReview } = await import('@/lib/self-hosted-sync/profile')
-  await requireConnectionReview(profiles[0].id)
+  if (options.isActive?.() === false) return false
+  const { getConnectionReviewProfile, requireConnectionReview } = await import('@/lib/self-hosted-sync/profile')
+  const profile = await getConnectionReviewProfile()
+  if (options.isActive?.() === false) return false
+  if (!profile) throw new Error('SELF_HOSTED_PREVIEW_CONNECTION_REQUIRED')
+  await requireConnectionReview(profile.id)
+  if (options.isActive?.() === false) return false
   pauseSyncEngine('selfHosted')
+  const state = usePlatformSwitchStore.getState()
   if (running || cancelling || dismissing || state.platform && state.platform !== 'selfHosted') return false
   const retry = state.platform === 'selfHosted' && (['error', 'cancelled'].includes(state.step) || state.skipped)
   if (state.platform === 'selfHosted' && state.step === 'completed' && !state.skipped) await dismissPlatformSwitch()
-  return switchSyncPlatform('selfHosted', retry, undefined, true)
+  return switchSyncPlatform('selfHosted', retry, undefined, true, options)
 }
 
-export async function switchSyncPlatform(platform: SyncPlatform, retry = false, workspaceSetup?: PlatformSwitchRecovery['workspaceSetup'], reviewConnection = false): Promise<boolean> {
+export function restoreCurrentRemoteContent() {
+  return switchSyncPlatform(useSettingStore.getState().primaryBackupMethod, false, undefined, false, { restoreRemote: true })
+}
+
+export async function switchSyncPlatform(platform: SyncPlatform, retry = false, workspaceSetup?: PlatformSwitchRecovery['workspaceSetup'], reviewConnection = false, options: PlatformSwitchStartOptions = {}): Promise<boolean> {
+  if (platform === 'selfHosted' && !supportsSelfHostedSync()) return false
+  if (options.isActive?.() === false) return false
   await restorePlatformSwitchRecovery()
+  // A caller may have left setup while durable recovery was being restored.
+  // This only guards starting a task; an already started write keeps its own
+  // cancellation, backup and recovery lifecycle.
+  if (options.isActive?.() === false) return false
   if (retry && usePlatformSwitchStore.getState().platform !== platform) return false
   const previousState = usePlatformSwitchStore.getState()
   if (running || cancelling || dismissing || (!retry && previousState.platform && !(previousState.step === 'completed' && previousState.skipped))) return false
-  if (!retry && !workspaceSetup && !(reviewConnection && platform === 'selfHosted') && useSettingStore.getState().primaryBackupMethod === platform) return false
+  const restoreRemote = retry ? previousState.restoreRemote : Boolean(options.restoreRemote)
+  if (restoreRemote && (platform === 'local' || platform === 'selfHosted' || workspaceSetup
+    || platform !== useSettingStore.getState().primaryBackupMethod || (!retry && previousState.platform))) return false
+  if (!restoreRemote && !retry && !workspaceSetup && !(reviewConnection && platform === 'selfHosted') && useSettingStore.getState().primaryBackupMethod === platform) return false
   if (hideTimer) clearTimeout(hideTimer)
   running = true
   const current = useSettingStore.getState().primaryBackupMethod
@@ -449,9 +549,24 @@ export async function switchSyncPlatform(platform: SyncPlatform, retry = false, 
   let releaseBackup: BackupLease | null = null
   let verified = false
   let cleanCancellation = false
+  let selfHostedActivation: PlatformSwitchRecovery['selfHostedActivation']
   const recoveryBackup = usePlatformSwitchStore.getState().backupPath
   let attemptBackupPaths = recoveryBackupPaths({ backupPath: recoveryBackup || undefined })
-  usePlatformSwitchStore.setState({ ...initialState, platform, backupPath: recoveryBackup })
+  usePlatformSwitchStore.setState({
+    ...initialState, platform, restoreRemote, backupPath: recoveryBackup,
+    estimate: estimateSwitch(null, { phase: 'scan', source: 'local', current: 0, total: 0 }),
+    automatic: Boolean(options.useRecommended && !retry && !restoreRemote && !previousState.skipped
+      && platform !== 'selfHosted' && !workspaceSetup),
+  })
+  const files = restoreRemote ? createRestoreFiles((fileIssue, ignoredFiles) => {
+    usePlatformSwitchStore.setState({ fileIssue, ignoredFiles })
+  }, assertSwitchActive) : undefined
+  // Publish automatic skips in batches instead of copying a growing list on every failure.
+  const publishIgnoredFiles = () => {
+    if (files && files.ignored.size !== usePlatformSwitchStore.getState().ignoredFiles.length) {
+      usePlatformSwitchStore.setState({ ignoredFiles: [...files.ignored] })
+    }
+  }
   try {
     const recoveryStore = await Store.load('store.json')
     let pendingRecovery = await recoveryStore.get<PlatformSwitchRecovery>('platformSwitchRecovery')
@@ -484,7 +599,7 @@ export async function switchSyncPlatform(platform: SyncPlatform, retry = false, 
     }
     if (platform === 'selfHosted' || current === 'selfHosted') {
       const collaboration = await import('@/lib/self-hosted-sync/collaboration')
-      await prepareSelfHostedLocalEditors()
+      await prepareLocalEditors()
       resumeSwitchCollaboration ??= collaboration.pauseSelfHostedCollaboration()
       await import('@/lib/self-hosted-sync/canvas-collaboration').then(module => module.closeAllCanvasCollaboration())
       await collaboration.waitForSelfHostedCollaborationIdle()
@@ -525,19 +640,22 @@ export async function switchSyncPlatform(platform: SyncPlatform, retry = false, 
     } else if (platform === 'selfHosted') {
       const review = await inspectSyncEngineSwitch(current, platform, (step, listing) => { assertSwitchActive(); usePlatformSwitchStore.setState({ step, listing: listing || null }) }, assertSwitchActive)
       assertSwitchActive()
+      const preview = review.selfHostedPreview
+      const library = preview?.libraries[0]
+      if (!preview || !library) throw new Error('SELF_HOSTED_PREVIEW_LIBRARY_REQUIRED')
       const decision = await new Promise<Decision | null>(resolve => {
         reviewDecision = resolve
-        usePlatformSwitchStore.setState({ step: 'review', review, selected: review.selfHostedPreview!.modules.map(module => module.id) })
+        usePlatformSwitchStore.setState({ step: 'review', review, selected: preview.modules.map(module => module.id) })
       })
       if (!decision) { assertSwitchActive(); return false }
       const { validateSelfHostedSwitchStrategy, executeSelfHostedSwitch } = await import('@/lib/self-hosted-sync/switch-execute')
-      validateSelfHostedSwitchStrategy(review.selfHostedPreview!, decision.strategy)
+      validateSelfHostedSwitchStrategy(preview, decision.strategy)
       assertSwitchConfiguration(current, workspace, 'validate')
       assertSwitchActive()
       usePlatformSwitchStore.setState({ step: 'preparing' })
-      const { revalidateSelfHostedSwitch, backupSelfHostedSwitch } = await import('@/lib/self-hosted-sync/switch-preview')
-      await revalidateSelfHostedSwitch(review.selfHostedPreview!, assertSwitchActive)
-      const selfHostedBackupPath = await backupSelfHostedSwitch(review.selfHostedPreview!, assertSwitchActive, progress)
+      const { revalidateSelfHostedSwitch, backupSelfHostedSwitch, getSelfHostedSwitchSnapshot } = await import('@/lib/self-hosted-sync/switch-preview')
+      await revalidateSelfHostedSwitch(preview, assertSwitchActive)
+      const selfHostedBackupPath = await backupSelfHostedSwitch(preview, assertSwitchActive, progress)
       usePlatformSwitchStore.setState({ selfHostedBackupPath })
       assertSwitchConfiguration(current, workspace, 'validate')
       if (await targetFingerprint(platform) !== fingerprint) throw syncStaleError({ stage: 'validate', path: 'syncTarget', check: 'configuration' })
@@ -546,62 +664,103 @@ export async function switchSyncPlatform(platform: SyncPlatform, retry = false, 
       pauseSyncEngine(current)
       const store = await Store.load('store.json')
       const previousRecovery = await store.get<PlatformSwitchRecovery>('platformSwitchRecovery')
+      const { getActiveProfileId, getConnectionReviewProfile, activateReviewedProfile } = await import('@/lib/self-hosted-sync/profile')
+      const { profileId, chosenLibraryId } = preview
+      const previousId = await getActiveProfileId()
+      selfHostedActivation = profileId === previousId ? undefined : { profileId, previousId }
       assertSwitchActive()
-      await store.set('platformSwitchRecovery', { ...previousRecovery, platform, originalPlatform: current, commitPlatform: undefined, workspace, targetFingerprint: fingerprint, workspaceSetup: activeWorkspaceSetup, selfHostedBackupPath, mutated: true, resolution: undefined, startedAt: Date.now() })
+      await store.set('platformSwitchRecovery', { ...previousRecovery, platform, originalPlatform: current, commitPlatform: undefined, workspace, targetFingerprint: fingerprint, workspaceSetup: activeWorkspaceSetup, selfHostedBackupPath, selfHostedActivation, mutated: true, resolution: undefined, startedAt: Date.now() })
       await store.save()
       await useSettingStore.getState().commitVerifiedPrimaryBackupMethod(platform, commitProgress, 'deferred', async () => {
+        if ((await getConnectionReviewProfile())?.id !== profileId) throw syncStaleError({ stage: 'validate', path: 'syncTarget', check: 'configuration' })
+        const { bindLibrary, createReviewedLibrary } = await import('@/lib/self-hosted-sync/workspaces')
+        assertSwitchActive()
+        await activateReviewedProfile(profileId)
+        assertSwitchActive()
+        const { syncEpoch } = getSelfHostedSwitchSnapshot(preview)
+        let createdLibraryId: string | undefined
+        if (preview.libraryIdToBind) {
+          if (library.workspaceId !== preview.libraryIdToBind) throw new Error('SELF_HOSTED_PREVIEW_LIBRARY_REQUIRED')
+          await bindLibrary(profileId, preview.libraryIdToBind, library.localRoot, false, syncEpoch)
+        } else if (library.workspaceId === null) {
+          createdLibraryId = await createReviewedLibrary(profileId, library.localRoot, preview.newLibraryUsesDefaultKey, syncEpoch)
+        }
+        assertSwitchActive()
         if (decision.strategy !== 'merge') {
-          await executeSelfHostedSwitch(review.selfHostedPreview!, decision.strategy, assertSwitchActive, progress)
+          await executeSelfHostedSwitch(preview, decision.strategy, assertSwitchActive, progress, createdLibraryId)
         }
         progress({ phase: 'start', kind: 'item', startupTask: 'refresh', source: 'local', current: 0, total: 0 })
         if (decision.strategy !== 'merge') {
-          await refreshSelfHostedSwitchStores(decision.strategy === 'remote', review.selfHostedPreview!.modules.some(module => module.id === 'canvases'))
+          await refreshSelfHostedSwitchStores(decision.strategy === 'remote', preview.modules.some(module => module.id === 'canvases'))
         }
         await reconcileSelfHosted()
         return { selfHostedRuntimeReady: true }
       }, assertSwitchActive)
+      if (chosenLibraryId) {
+        void import('@/lib/self-hosted-sync/initial-library-choice')
+          .then(({ clearInitialLibraryChoiceIfMatches }) => clearInitialLibraryChoiceIfMatches(profileId, library.localRoot, chosenLibraryId))
+          .catch(error => console.warn('[self-hosted-sync] Unable to clear the confirmed library choice', error))
+      }
     } else {
-      const plan = await inspectPlatformSwitchPlan(platform, progress)
+      if (restoreRemote) await prepareLocalEditors()
+      const trees: GitTreeCache = new Map()
+      const plan = await inspectPlatformSwitchPlan(platform, progress, undefined, files, trees)
       activePlan = plan
+      publishIgnoredFiles()
       assertSwitchActive()
       const selected = [...plan.available]
-      const automatic = !selected.length
-      usePlatformSwitchStore.setState({ plan, selected, automatic })
-      const decision: Decision | null = automatic ? { strategy: 'local', selected, resolutions: {} } : await new Promise<Decision | null>(resolve => {
+      if (restoreRemote && (!selected.length || plan.unavailableModules.length)) throw new Error('SYNC_SWITCH_UNAVAILABLE_REMOTE_DATA')
+      const automatic = !selected.length || Boolean(options.useRecommended && !retry && !restoreRemote
+        && !pendingRecovery && !activeWorkspaceSetup && !inheritedUnverified
+        && (!selected.includes('notes') || useSettingStore.getState().autoSync !== 'disabled')
+        && !previousState.skipped && canCombineSwitchPlan(plan))
+      const resolutions: Record<string, SwitchResolution> = {}
+      if (!restoreRemote) {
+        for (const conflict of plan.conflicts) if (conflict.allowBoth) resolutions[conflict.id] = 'both'
+      }
+      usePlatformSwitchStore.setState({ plan, selected, automatic, resolutions })
+      const decision: Decision | null = automatic ? { strategy: 'merge', selected, resolutions: {} } : await new Promise<Decision | null>(resolve => {
         reviewDecision = resolve
-        usePlatformSwitchStore.setState({ step: 'review' })
+        usePlatformSwitchStore.setState(restoreRemote ? { step: 'confirm', strategy: 'remote' } : { step: 'review' })
       })
       if (!decision) { assertSwitchActive(); return false }
       assertSwitchConfiguration(current, workspace, 'validate')
-      usePlatformSwitchStore.setState({ strategy: decision.strategy })
+      usePlatformSwitchStore.setState({ strategy: decision.strategy, step: 'preparing' })
       const latestActivePath = (await import('./article')).default.getState().activeFilePath
-      if (latestActivePath && !await prepareActiveEditorDeactivationDurably(latestActivePath)) throw new Error('SYNC_SWITCH_EDITOR_BUSY')
+      if (restoreRemote) await prepareLocalEditors()
+      else if (latestActivePath && !await prepareActiveEditorDeactivationDurably(latestActivePath)) throw new Error('SYNC_SWITCH_EDITOR_BUSY')
       await preparePlatformSwitchDecision(plan, decision.strategy, decision.selected, decision.resolutions)
-      await revalidatePlatformSwitchPlan(plan, progress)
+      assertSwitchActive()
+      assertSwitchConfiguration(current, workspace, 'validate')
+      // Backup checks the source bytes against the preview while copying.
+      // Compare both live sides once, after backup and before any sync write.
       releaseBackup = await backupPlatformSwitchPlan(plan, progress)
       attemptBackupPaths = recoveryBackupPaths({ backupPaths: attemptBackupPaths }, plan)
       usePlatformSwitchStore.setState({ backupPath: plan.backupPath || null })
-      // After the backup, recheck remote state once more before any setting or data write.
-      await revalidatePlatformSwitchPlan(plan, progress)
-      if (usePlatformSwitchStore.getState().cancelRequested) throw new Error('SYNC_SWITCH_CANCELLED')
+      await revalidatePlatformSwitchPlan(plan, progress, trees)
+      assertSwitchActive()
+      assertSwitchConfiguration(current, workspace, 'validate')
       pauseSyncEngine(current)
       usePlatformSwitchStore.setState({ mutated: true })
       const store = await Store.load('store.json')
       const previousRecovery = await store.get<PlatformSwitchRecovery>('platformSwitchRecovery')
       attemptBackupPaths = recoveryBackupPaths(previousRecovery, { backupPaths: attemptBackupPaths })
-      await store.set('platformSwitchRecovery', { ...previousRecovery, platform, originalPlatform: current, commitPlatform: undefined, workspace, targetFingerprint: fingerprint, workspaceSetup: activeWorkspaceSetup, mutated: true, resolution: undefined, backupPath: plan.backupPath,
+      await store.set('platformSwitchRecovery', { ...previousRecovery, platform, restoreRemote, originalPlatform: current, commitPlatform: undefined, workspace, targetFingerprint: fingerprint, workspaceSetup: activeWorkspaceSetup, mutated: true, resolution: undefined, backupPath: plan.backupPath,
         backupPaths: attemptBackupPaths, startedAt: Date.now() })
       await store.save()
-      await executePlatformSwitchPlan(plan, decision.strategy, decision.selected, decision.resolutions, progress)
+      await executePlatformSwitchPlan(plan, decision.strategy, decision.selected, decision.resolutions, progress, trees)
+      publishIgnoredFiles()
       assertSwitchConfiguration(current, workspace, 'verify')
       // Opted-out domains must not be reconciled by the periodic queue immediately after switching.
       const settings = useSettingStore.getState()
       const previousPreferences = { autoRecordSyncEnabled: settings.autoRecordSyncEnabled, autoSettingsSyncEnabled: settings.autoSettingsSyncEnabled, autoConversationSyncEnabled: settings.autoConversationSyncEnabled, autoSync: settings.autoSync }
       try {
-        if (!decision.selected.includes('records') && settings.autoRecordSyncEnabled) await settings.setAutoRecordSyncEnabled(false)
-        if (!decision.selected.includes('settings') && settings.autoSettingsSyncEnabled) await settings.setAutoSettingsSyncEnabled(false)
-        if (!decision.selected.includes('conversations') && settings.autoConversationSyncEnabled) await settings.setAutoConversationSyncEnabled(false)
-        if (plan.available.includes('notes') && !decision.selected.includes('notes')) await settings.setAutoSync('disabled')
+        if (!restoreRemote) {
+          if (!decision.selected.includes('records') && settings.autoRecordSyncEnabled) await settings.setAutoRecordSyncEnabled(false)
+          if (!decision.selected.includes('settings') && settings.autoSettingsSyncEnabled) await settings.setAutoSettingsSyncEnabled(false)
+          if (!decision.selected.includes('conversations') && settings.autoConversationSyncEnabled) await settings.setAutoConversationSyncEnabled(false)
+          if (plan.available.includes('notes') && !decision.selected.includes('notes')) await settings.setAutoSync('disabled')
+        }
         await useSettingStore.getState().commitVerifiedPrimaryBackupMethod(platform, commitProgress, 'deferred', undefined, assertSwitchActive)
       } catch (error) {
         for (const [key, value] of Object.entries(previousPreferences)) await store.set(key, value)
@@ -615,10 +774,25 @@ export async function switchSyncPlatform(platform: SyncPlatform, retry = false, 
     verified = true
     return true
   } catch (error) {
-    if (platform === 'selfHosted') pauseSyncEngine('selfHosted')
+    publishIgnoredFiles()
+    if (error instanceof SwitchFileBatchError) usePlatformSwitchStore.setState({ failedFiles: error.failures })
+    let sessionRequired = false
+    if (platform === 'selfHosted') {
+      const { isSelfHostedAuthenticationError } = await import('@/lib/self-hosted-sync/profile')
+      sessionRequired = isSelfHostedAuthenticationError(error)
+      await import('@/lib/self-hosted-sync/runtime').then(module => module.getSelfHostedSyncRuntime().stopAndWait())
+      if (selfHostedActivation) {
+        const { restoreReviewedProfile } = await import('@/lib/self-hosted-sync/profile')
+        await restoreReviewedProfile(selfHostedActivation.profileId, selfHostedActivation.previousId).catch(restoreError => {
+          console.warn('[self-hosted-sync] Could not restore the prior connection. Recovery remains pending.', restoreError)
+        })
+      }
+    }
     const state = usePlatformSwitchStore.getState()
     const cancelled = state.cancelRequested || (error instanceof Error && error.message === 'SYNC_SWITCH_CANCELLED')
-    const message = cancelled ? 'SYNC_SWITCH_CANCELLED' : sanitizeSyncErrorMessage(withSyncStaleContext(error, switchErrorContext(state, 'validate')))
+    const message = cancelled ? 'SYNC_SWITCH_CANCELLED'
+      : sessionRequired ? 'SELF_HOSTED_SESSION_REQUIRED'
+        : sanitizeSyncErrorMessage(withSyncStaleContext(error, switchErrorContext(state, 'validate')))
     usePlatformSwitchStore.setState({ failedStep: state.step, step: cancelled ? 'cancelled' : 'error', error: message, cancelRequested: false })
     try {
       const store = await Store.load('store.json')
@@ -631,7 +805,7 @@ export async function switchSyncPlatform(platform: SyncPlatform, retry = false, 
         return false
       }
       // Keep the failed attempt and its backup durable, including a deliberate skip.
-      await store.set('platformSwitchRecovery', { ...recovery, platform, originalPlatform: current, commitPlatform: undefined,
+      await store.set('platformSwitchRecovery', { ...recovery, platform, restoreRemote, originalPlatform: current, commitPlatform: undefined,
         workspace, targetFingerprint: fingerprint, workspaceSetup: activeWorkspaceSetup, mutated: state.mutated, resolution: cancelled ? 'cancelled' : undefined,
         backupPath: state.backupPath || recovery?.backupPath,
         backupPaths: attemptBackupPaths,
@@ -653,6 +827,11 @@ export async function switchSyncPlatform(platform: SyncPlatform, retry = false, 
       await finishBackupRetention(releaseBackup, attemptBackupPaths, verified, cleanCancellation)
       running = false
       usePlatformSwitchStore.setState({ cancelRequested: false })
+      const request = returnAfterCancellation
+      returnAfterCancellation = null
+      if (request && cleanCancellation) useSelfHostedSetupReturnStore.setState({ request })
+      // The dialog may show an error while its recovery marker is still being saved.
+      else if (request && usePlatformSwitchStore.getState().step === 'error') void returnToSelfHostedSetup(request.intent)
     }
   }
 }
@@ -661,6 +840,7 @@ export async function skipPlatformSwitchError() {
   if (state.selfHostedSafetyBackupPath) return false
   const platform = state.platform
   if (!platform || running || cancelling || dismissing || !['error', 'cancelled'].includes(state.step)) return false
+  if (platform === 'selfHosted' && !state.mutated) return false
   const previous = useSettingStore.getState().primaryBackupMethod
   const workspace = useSettingStore.getState().workspacePath
   running = true
@@ -746,11 +926,10 @@ export async function continueSelfHostedSwitchWithoutSettings() {
   const state = usePlatformSwitchStore.getState()
   if (running || cancelling || dismissing || state.platform !== 'selfHosted' || state.step !== 'error'
     || state.mutated || state.error !== 'SELF_HOSTED_PREVIEW_SETTING_DECRYPTION_FAILED') return
-  const database = await import('@/db').then(module => module.getDb())
-  const profiles = await database.select<Array<{ id: string }>>("select id from self_hosted_sync_profiles where state = 'connected' order by updated_at desc limit 1")
-  if (!profiles[0]) return
-  const { updateDomainToggle } = await import('@/lib/self-hosted-sync/profile')
-  await updateDomainToggle(profiles[0].id, 'settings', false)
+  const { getConnectionReviewProfile, updateDomainToggle } = await import('@/lib/self-hosted-sync/profile')
+  const profile = await getConnectionReviewProfile()
+  if (!profile) return
+  await updateDomainToggle(profile.id, 'settings', false)
   await retryPlatformSwitch()
 }
 
@@ -761,7 +940,7 @@ export async function recoverPlatformSwitchLocalBackup() {
   let releaseBackup: BackupLease | null = null
   let verified = false
   let attemptBackupPaths = recoveryBackupPaths({ backupPath })
-  usePlatformSwitchStore.setState({ step: 'preparing', error: null, cancelRequested: false, skipped: false })
+  usePlatformSwitchStore.setState({ step: 'preparing', estimate: null, progress: null, error: null, cancelRequested: false, skipped: false })
   try {
     releaseBackup = await acquireActiveSwitchBackup(backupPath)
     if (!paused) {
@@ -826,7 +1005,7 @@ export async function recoverSelfHostedSwitchBackup() {
     || !state.selfHostedBackupPath || !(['error', 'cancelled'].includes(state.step) || state.skipped)) return
   running = true
   const backupPath = state.selfHostedBackupPath
-  usePlatformSwitchStore.setState({ step: 'preparing', error: null, cancelRequested: false, recoveringSelfHostedBackup: true })
+  usePlatformSwitchStore.setState({ step: 'preparing', estimate: null, progress: null, error: null, cancelRequested: false, recoveringSelfHostedBackup: true })
   try {
     const { captureSelfHostedSwitchBackup, readSelfHostedSwitchBackup, restoreSelfHostedSwitchBackup } = await import('@/lib/self-hosted-sync/switch-backup')
     const { manifest } = await readSelfHostedSwitchBackup(backupPath)
@@ -839,7 +1018,7 @@ export async function recoverSelfHostedSwitchBackup() {
     pauseSyncEngine(useSettingStore.getState().primaryBackupMethod)
     pauseSyncEngine('selfHosted')
     const collaboration = await import('@/lib/self-hosted-sync/collaboration')
-    const activePath = await prepareSelfHostedLocalEditors()
+    const activePath = await prepareLocalEditors()
     resumeSwitchCollaboration ??= collaboration.pauseSelfHostedCollaboration()
     await import('@/lib/self-hosted-sync/canvas-collaboration').then(module => module.closeAllCanvasCollaboration())
     await collaboration.waitForSelfHostedCollaborationIdle()
@@ -850,8 +1029,12 @@ export async function recoverSelfHostedSwitchBackup() {
     if (!recovery || recovery.selfHostedBackupPath !== backupPath) throw new Error('SELF_HOSTED_BACKUP_INVALID')
     const { getDb } = await import('@/db')
     const bindings = await (await getDb()).select<Array<{ workspaceId: string; localRoot: string }>>(
-      `select workspace_id as workspaceId, local_root as localRoot from self_hosted_workspace_bindings
-       where workspace_type = 'library' and local_root is not null`,
+      `select b.workspace_id as workspaceId, b.local_root as localRoot
+       from self_hosted_workspace_bindings b join self_hosted_sync_profiles p on p.id = b.profile_id
+       where b.workspace_type = 'library' and b.local_root is not null
+         and (b.profile_id = $1 or p.state = 'connected')
+       order by p.state = 'connected' desc`,
+      [manifest.profileId],
     )
     const { getCurrentWorkspaceRoot } = await import('@/lib/self-hosted-sync/workspaces')
     const activeRoot = await getCurrentWorkspaceRoot()

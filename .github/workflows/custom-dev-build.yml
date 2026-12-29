@@ -100,10 +100,11 @@ jobs:
           test_dir=$(mktemp -d)
           pnpm --dir "$test_dir" add jsdom@26 --ignore-scripts
           HTML_EMBED_DOM_MODULE="$test_dir/node_modules/jsdom/lib/api.js" node scripts/html-embed-fixture.mjs
+          HTML_EMBED_DOM_MODULE="$test_dir/node_modules/jsdom/lib/api.js" node scripts/todo-subtasks-fixture.mjs
           node --experimental-strip-types scripts/round-trip-fixture.mjs
           pnpm plugin-api:check-version
           pnpm exec tsc --noEmit --incremental false
-          pnpm exec eslint src/extensions/html-embed src/extensions/locales src/extensions/custom-updates scripts/html-embed-*.ts scripts/html-embed-*.tsx
+          pnpm exec eslint src/extensions/html-embed src/extensions/locales src/extensions/custom-updates src/extensions/todo-subtasks scripts/html-embed-*.ts scripts/html-embed-*.tsx scripts/todo-subtasks-*.tsx
 
   desktop:
     needs: [prepare, validate]

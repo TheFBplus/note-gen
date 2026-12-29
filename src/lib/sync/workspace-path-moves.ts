@@ -1,7 +1,10 @@
 import { exists, lstat } from '@tauri-apps/plugin-fs'
 import { invoke } from '@tauri-apps/api/core'
 import { Store } from '@tauri-apps/plugin-store'
+import { assertSyncableWorkspaceFile } from '@/config/sync-exclusions'
 import emitter from '@/lib/emitter'
+import { getCurrentEditorWorkspaceRoot, markEditorPathTreeMutation } from '@/lib/editor-deactivation'
+import { getGitMoveCommitMessage } from './commit-message'
 import { getFilePathOptions } from '@/lib/workspace'
 import type { CloudFolderConfig, S3Config, WebDAVConfig } from '@/types/sync'
 import { getPathMoveConfiguration, type PathMoveProvider } from './path-move-configuration'
@@ -10,11 +13,16 @@ import { s3MovePath, type S3PathIdentity } from './s3'
 import { moveCloudFolderPath } from './cloud-folder-path-move'
 import type { Proxy } from '@tauri-apps/plugin-http'
 import { webdavMovePath, type WebDAVPathIdentity } from './webdav'
+import { canResumeTransfer, recoveryDelay } from './sync-recovery'
+import { isSyncHidden } from './sync-scheduling'
+import { syncQuotaDelay } from './sync-http-error'
 import { syncStaleError } from './sync-stale-error'
+import { workspaceMoveHash } from './move-content'
 import { moveGithubPath, type GitPathEntry } from './github-path-migration-commit'
 import {
   applyPathMoveMetadata,
   capturePathMoveMetadata,
+  combineGitMoveMetadata,
   type PathMoveMetadata,
   rebindPathMoveMetadata,
 } from './path-move-metadata'
@@ -44,6 +52,16 @@ function serialize<T>(operation: () => Promise<T>): Promise<T> {
   const result = pending.then(operation, operation)
   pending = result.catch(() => undefined)
   return result
+}
+
+// Snapshot the tail without holding a lock while reading an image.
+export async function waitForWorkspacePathWrites() {
+  await pending
+}
+
+/** Keep the final local pull write and its rollback outside a path move. */
+export function runWorkspacePathPullWrite<T>(write: () => Promise<T>): Promise<T> {
+  return serialize(write)
 }
 
 function isWorkspacePath(path: string): boolean {
@@ -110,6 +128,35 @@ async function localExists(path: string): Promise<boolean> {
   return exists(options.path, { baseDir: options.baseDir })
 }
 
+/** exists() can also be false on access errors. Only retire a journal entry
+ * for a confirmed missing path in an available workspace. */
+async function moveTargetExists(path: string): Promise<boolean> {
+  const options = await getFilePathOptions(path)
+  if (await exists(options.path, { baseDir: options.baseDir })) return true
+  const root = await getFilePathOptions('')
+  if (!(await lstat(root.path, { baseDir: root.baseDir })).isDirectory) {
+    throw syncStaleError({ stage: 'apply', path, check: 'configuration' })
+  }
+  try {
+    await lstat(options.path, { baseDir: options.baseDir })
+  } catch (error) {
+    const missing = /(?:\(os error [23]\)|\bENOENT\b|no such file or directory|(?:file|path) not found)\s*$/i.test(String(error))
+    if (missing) return false
+    throw error
+  }
+  // The target reappeared or is a dangling link. Don't move or retire it.
+  throw syncStaleError({ stage: 'apply', path, source: 'local', check: 'version' })
+}
+
+async function localFileMatchesGitBlob(path: string, version: unknown): Promise<boolean> {
+  if (typeof version !== 'string' || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(version)) return false
+  const options = await getFilePathOptions(path)
+  const fsOptions = { baseDir: options.baseDir }
+  const info = await lstat(options.path, fsOptions)
+  return info.isFile && !info.isSymlink
+    && !!await workspaceMoveHash(await getCurrentEditorWorkspaceRoot(), path, version)
+}
+
 function destination(entry: PathMove, later: PathMove[]): string {
   return pathAfterMoves(entry.target, later)
 }
@@ -117,6 +164,21 @@ function destination(entry: PathMove, later: PathMove[]): string {
 function pathAfterMoves(path: string, later: PathMove[]): string {
   return later.reduce((current, move) => current === move.source || current.startsWith(`${move.source}/`)
     ? `${move.target}${current.slice(move.source.length)}` : current, path)
+}
+
+/** A crash can leave A → B completed locally and B → C only prepared.
+ * Resolve unstarted steps from the tail before using them to redirect B
+ * (or any of its children) to a destination that was never created. */
+async function discardUnstartedMoves(entries: PathMove[]): Promise<void> {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index]
+    if (entry.ready || entry.expected !== undefined) continue
+    const later = entries.slice(index + 1)
+    if (await localExists(pathAfterMoves(entry.source, later))
+      && !await moveTargetExists(destination(entry, later))) {
+      entries.splice(index, 1)
+    }
+  }
 }
 
 async function reportMove(context: MoveContext, path: string, error?: unknown): Promise<void> {
@@ -134,7 +196,7 @@ async function reportMove(context: MoveContext, path: string, error?: unknown): 
  * Holding the journal lock also prevents another local rename during a remote
  * snapshot commit. Remote failure never rolls back a successful local move. */
 export async function withWorkspacePathMoves<T>(
-  moves: Array<{ source: string; target: string }>, move: () => Promise<T>,
+  moves: Array<{ source: string; target: string }>, move: () => Promise<T>, singleMoveConfirmedOnReturn = false,
 ): Promise<T> {
   const result = await serialize(async () => {
     const context = await getMoveContext()
@@ -160,9 +222,17 @@ export async function withWorkspacePathMoves<T>(
       })
     }
     if (!additions.length) return { value: await move(), context: null }
+    const workspaceRoot = await getCurrentEditorWorkspaceRoot()
     await assertContext(context)
     await journal.set(context.key, [...previous, ...additions])
     await journal.save()
+    const markMovedPaths = () => {
+      for (const { source, target } of additions) {
+        markEditorPathTreeMutation(source, workspaceRoot)
+        markEditorPathTreeMutation(target, workspaceRoot)
+      }
+    }
+    markMovedPaths()
     let value: T
     try { value = await move() }
     catch (error) {
@@ -175,6 +245,8 @@ export async function withWorkspacePathMoves<T>(
         await journal.save()
       }
       throw error
+    } finally {
+      markMovedPaths()
     }
     try {
       await assertContext(context)
@@ -186,7 +258,9 @@ export async function withWorkspacePathMoves<T>(
           next.splice(next.indexOf(entry), 1) // Unstarted or rolled back item.
           continue
         }
-        if (!sourceExists && targetExists) {
+        // The single-move callback returns only after the local move. A new
+        // file at the original name does not undo that move.
+        if (targetExists && (!sourceExists || (context.provider === 'gitea' && singleMoveConfirmedOnReturn))) {
           await applyPathMoveMetadata(entry.metadata)
           entry.ready = true
         }
@@ -206,50 +280,162 @@ export async function withWorkspacePathMoves<T>(
 }
 
 export function withWorkspacePathMove<T>(source: string, target: string, move: () => Promise<T>): Promise<T> {
-  return withWorkspacePathMoves([{ source, target }], move)
+  return withWorkspacePathMoves([{ source, target }], move, true)
+}
+
+function overlaps(left: string, right: string) {
+  const a = left.normalize('NFC').toLowerCase()
+  const b = right.normalize('NFC').toLowerCase()
+  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/')
+}
+
+async function combineUnstartedGitMoves(entries: PathMove[], context: MoveContext) {
+  const [first, second] = entries
+  const provider = context.provider
+  if (!second || (provider !== 'github' && provider !== 'gitee' && provider !== 'gitlab' && provider !== 'gitea')
+    || first.target !== second.source || !first.ready || !second.ready
+    || first.expected !== undefined || second.expected !== undefined
+    || [first, second].some(item => item.metadata.source !== item.source || item.metadata.target !== item.target
+      || item.metadata.context?.provider !== provider)) return false
+  const paths = [first.source, first.target, second.target]
+  if (paths.some((path, i) => paths.slice(i + 1).some(other => overlaps(path, other)))
+    || entries.slice(2).some(move => paths.some(path => overlaps(path, move.source) || overlaps(path, move.target)))) return false
+  const metadata = combineGitMoveMetadata(first.metadata, second.metadata)
+  if (!metadata || await moveTargetExists(first.source) || await moveTargetExists(first.target)
+    || !await moveTargetExists(second.target)) return false
+  // No intermediate user file or directory may be absorbed by the shortcut.
+  // An uncertain lookup falls back to ordinary ordered replay.
+  const { workspacePathCheck } = await import('./remote-library')
+  try {
+    const check = await workspacePathCheck(provider)
+    if (await check(first.target) || await check(second.target)) return false
+    const isFolder = Object.keys(metadata.stores.syncedFileShas.source).some(path => path.startsWith(first.source + '/'))
+    const source = await check(first.source, isFolder)
+    if (!source?.version || (!isFolder && source.version !== metadata.stores.syncedFileShas.source[first.source])) return false
+  } catch (error) {
+    if (canResumeTransfer(error)) throw error
+    return false
+  }
+  await assertContext(context)
+  entries.splice(0, 2, { ...first, target: second.target, metadata })
+  return true
+}
+
+let retry: { key: string; attempts: number; until: number; timer: ReturnType<typeof setTimeout> } | undefined
+function scheduleMoveRetry(context: MoveContext, error: unknown) {
+  if (!canResumeTransfer(error) || typeof window === 'undefined') return
+  const attempts = retry?.key === context.key ? retry.attempts : 0
+  const delay = Math.max(recoveryDelay(error, attempts), syncQuotaDelay(context.provider, true))
+  if (retry) clearTimeout(retry.timer)
+  const timer = setTimeout(() => {
+    if (retry?.timer !== timer || isSyncHidden() || navigator.onLine === false) return
+    void retryWorkspacePathMoves(undefined, context.key).catch(() => { /* Retry state is owned by the journal. */ })
+  }, delay)
+  retry = { key: context.key, attempts: attempts + 1, until: Date.now() + delay, timer }
 }
 
 /** Startup, online, manual retry and normal uploads share the ordered queue.
  * Pure remote moves preserve remote bytes, including directory-only children. */
-export function retryWorkspacePathMoves(): Promise<void> {
+export function retryWorkspacePathMoves(path?: string, expectedContext?: string): Promise<void> {
   return serialize(async () => {
     const context = await getMoveContext()
-    if (!context) return
+    if (!context || (expectedContext && context.key !== expectedContext)) return
+    if (expectedContext && (isSyncHidden() || navigator.onLine === false
+      || await (await Store.load('store.json')).get('autoSync') === 'disabled')) return
     await assertContext(context)
     const journal = await Store.load(context.journalName)
     const entries = readMoves(await journal.get(context.key))
-    const hadMoves = entries.length > 0
+    if (!entries.length) return
+    if (path && !entries.some(entry => overlaps(path, entry.source) || overlaps(path, entry.target))) return
+    const quota = syncQuotaDelay(context.provider, true)
+    if (quota > 0) {
+      const error = new Error('HTTP 429 Retry-After: ' + Math.ceil(quota / 1000))
+      scheduleMoveRetry(context, error)
+      throw error
+    }
+    if (path && retry?.key === context.key && retry.until > Date.now()) throw new Error('SYNC_LOCAL_BUSY')
+    const saveMoves = async () => {
+      await assertContext(context)
+      await journal.set(context.key, entries)
+      await journal.save()
+    }
+    const originalCount = entries.length
+    await discardUnstartedMoves(entries)
+    if (entries.length !== originalCount) await saveMoves()
+    const finishMove = async (path: string) => {
+      entries.shift()
+      await saveMoves()
+      await reportMove(context, path)
+    }
     while (entries.length) {
+      if (path && context.provider !== 'selfHosted') {
+        // A failed rename elsewhere must not block a save. Never jump over
+        // a dependency, an unfinished local move or a case/Unicode alias.
+        const index = entries.findIndex(move => overlaps(path, move.source) || overlaps(path, move.target))
+        if (index < 0) return
+        const next = entries[index]
+        if (index > 0 && next.ready && entries.slice(0, index).every(earlier =>
+          earlier.ready && [next.source, next.target].every(name =>
+            !overlaps(name, earlier.source) && !overlaps(name, earlier.target)))) {
+          entries.unshift(...entries.splice(index, 1))
+        }
+      }
       const entry = entries[0]
       const finalTarget = destination(entry, entries.slice(1))
       try {
         await assertContext(context)
-        const sourceExists = await localExists(entry.source)
-        const targetExists = await localExists(finalTarget)
-        if (!entry.ready && sourceExists && !await localExists(entry.target)) {
-          entries.shift() // Prepared before a local operation that never happened.
-          await journal.set(context.key, entries)
-          await journal.save()
+        if (await combineUnstartedGitMoves(entries, context)) {
+          await saveMoves()
           continue
         }
-        if (!targetExists) throw new Error(`本地重命名目标已不存在，已保留远端原路径：${entry.source} → ${finalTarget}`)
-        if (sourceExists && finalTarget !== entry.source) throw new Error(`本地原路径和新路径同时存在，未覆盖或删除任何文件：${entry.source} → ${finalTarget}`)
+        const sourceExists = await localExists(entry.source)
+        // Older clients kept retrying even after the local destination was
+        // deleted. Follow later renames first: A → B → C still needs B on
+        // the remote when only C exists locally.
+        if (!await moveTargetExists(finalTarget)) {
+          // A remote operation may have started before the local path vanished.
+          // Retain its frozen snapshot outside the active queue without issuing
+          // another remote move or trying to undo a partially completed one.
+          if (entry.expected !== undefined) {
+            await assertContext(context)
+            await journal.set(`interrupted:${context.key}:${entry.id}`, entry)
+          }
+          await finishMove(finalTarget)
+          continue
+        }
+        const sourceReused = sourceExists && finalTarget !== entry.source
+        const sourceVersions: Record<string, string | number> = entry.metadata.stores?.syncedFileShas?.source ?? {}
+        const canReuseSource = context.provider === 'gitea' && sourceReused && (entry.ready
+          // An older journal may have stopped before applying metadata. The
+          // recorded Git blob can still prove which local file was moved.
+          || await localFileMatchesGitBlob(finalTarget, sourceVersions[entry.source]))
+        if (sourceReused && !canReuseSource) {
+          throw new Error(`本地两份文件均已保留。请将旧路径移到其他位置后重试：${entry.source} → ${finalTarget}`)
+        }
         if (!entry.ready) {
           await applyPathMoveMetadata(entry.metadata)
           entry.ready = true
-          await journal.set(context.key, entries)
-          await journal.save()
+          await saveMoves()
         }
         const assertCurrent = async () => {
           await assertContext(context)
           return await localExists(finalTarget)
-            && (!await localExists(entry.source) || finalTarget === entry.source)
+            && (canReuseSource || finalTarget === entry.source || !await localExists(entry.source))
         }
         const rememberSource = async (expected: unknown) => {
           await assertContext(context)
+          if (canReuseSource && isGitPlatformPathSnapshot(expected)) {
+            const versionsMatch = expected.files.every(file => {
+              const path = file.path ? `${entry.source}/${file.path}` : entry.source
+              const version = sourceVersions[path]
+              return typeof version === 'string' && version.toLowerCase() === file.sha
+            })
+            if (!versionsMatch && !(expected.root.type === 'blob' && await localFileMatchesGitBlob(finalTarget, expected.root.sha))) {
+              throw new Error(`旧路径已有本地文件，远端源版本无法确认，已保留所有文件：${entry.source}`)
+            }
+          }
           entry.expected = expected
-          await journal.set(context.key, entries)
-          await journal.save()
+          await saveMoves()
         }
         const mapVersion = (file: { path: string; sourceVersion: string; targetVersion: string; sourceHash: string; targetHash: string }) => {
           const suffix = file.path ? `/${file.path}` : ''
@@ -267,11 +453,13 @@ export function retryWorkspacePathMoves(): Promise<void> {
           }
           await moveGithubPath({
             source: entry.source, target: entry.target, expected: entry.expected as GitPathEntry | undefined,
+            message: await getGitMoveCommitMessage(entry.source, entry.target, finalTarget),
             rememberSource, assertCurrent,
           })
         } else if (context.provider === 'gitee' || context.provider === 'gitlab' || context.provider === 'gitea') {
           if (entry.expected !== undefined && !isGitPlatformPathSnapshot(entry.expected)) throw new Error('Git 重命名版本记录无效')
           await moveGitPlatformPath(context.provider, entry.source, entry.target, {
+            message: await getGitMoveCommitMessage(entry.source, entry.target, finalTarget),
             expected: entry.expected, rememberSource, assertCurrent,
           })
         } else if (context.provider === 'webdav') {
@@ -307,17 +495,18 @@ export function retryWorkspacePathMoves(): Promise<void> {
             expected: entry.expected, rememberSource, assertCurrent,
           })
         }
-        await assertContext(context)
-        entries.shift()
-        await journal.set(context.key, entries)
-        await journal.save()
-        await reportMove(context, finalTarget)
+        await finishMove(finalTarget)
       } catch (error) {
-        await reportMove(context, finalTarget, error)
+        scheduleMoveRetry(context, error)
+        if (!canResumeTransfer(error) || (retry?.attempts ?? 0) >= 4) await reportMove(context, finalTarget, error)
         throw error
       }
     }
-    if (hadMoves && context.provider === 'selfHosted') {
+    if (retry?.key === context.key) {
+      clearTimeout(retry.timer)
+      retry = undefined
+    }
+    if (context.provider === 'selfHosted') {
       const { getSelfHostedSyncRuntime } = await import('@/lib/self-hosted-sync/runtime')
       await getSelfHostedSyncRuntime().wake('workspace:path-moves-completed')
     }
@@ -326,7 +515,8 @@ export function retryWorkspacePathMoves(): Promise<void> {
 
 /** Uploads must not create a new path before its pending remote rename. */
 export async function prepareWorkspacePathUpload(path: string): Promise<void> {
-  await retryWorkspacePathMoves()
+  assertSyncableWorkspaceFile(path)
+  await retryWorkspacePathMoves(path)
   // A queued upload for an old path must not recreate it after a rename.
   if (await getWorkspacePathMoveContext() && !await localExists(path)) {
     throw new Error(`本地路径已变化，已取消上传：${path}`)

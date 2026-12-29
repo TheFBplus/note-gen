@@ -1,6 +1,9 @@
 'use client'
 
+import { desktopShortcutBlocked } from '@/lib/desktop-keyboard'
+import { useSidebarStore } from '@/stores/sidebar'
 import { readingKey, useEditorReadingStore } from '@/stores/editor-reading'
+import useArticleStore from '@/stores/article'
 
 import { PluginFileIcon } from '@/components/plugins/plugin-file-icon'
 import { WikiFolderIcon } from '@/components/wiki/wiki-folder-icon'
@@ -8,7 +11,7 @@ import { isWikiFolderPath } from '@/lib/wiki/path'
 import { isWritingAssetsFolder } from '@/lib/writing-assets-path'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ExternalLink, FileLock, FilePlus2, FileText, Folder, Globe2, LockKeyholeOpen, Maximize2, MessageSquareText, MoreHorizontal, PackageOpen, Palette, PanelBottom, PanelLeft, PanelRight, PanelTop, Pin, PinOff, Plus, Redo2, RotateCw, Undo2, X } from 'lucide-react'
-import { platform } from '@tauri-apps/plugin-os'
+import { useDesktopPlatform } from '@/hooks/use-desktop-platform'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { checkIsTauri } from '@/lib/check'
 import { SortableContext, horizontalListSortingStrategy, useSortable } from '@dnd-kit/sortable'
@@ -28,6 +31,7 @@ import {
   DropdownMenuSeparator, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import useSettingStore from '@/stores/setting'
+import { useInitialSetupStore } from '@/stores/initial-setup'
 import type { Mark } from '@/db/marks'
 import { isRecordTabPath } from '../mark/mark-record-tab'
 import { getMarkTypeListBadgeClasses } from '../mark/mark-type-meta'
@@ -40,7 +44,7 @@ import { usePluginStore } from '@/stores/plugins'
 import { isPluginEnabledInWorkspace } from '@/lib/plugins/internal-types'
 import { isPluginDisplayVisible } from '@/lib/plugins/display-preferences'
 import { usePluginLocalization } from '@/lib/plugins/localization'
-import { resolvePluginViewTitle } from '@/app/core/setting/plugins/plugin-display'
+import { resolvePluginTabLabels } from '@/app/core/setting/plugins/plugin-display'
 import { openPluginView } from '@/lib/plugins/ui-registry'
 import { parsePluginEditorTabPath } from '@/lib/plugins/editor-tab'
 import { toast } from 'sonner'
@@ -88,13 +92,14 @@ interface TabBarProps {
 }
 
 function SortableTabWithMenu({
-  tab, groupId, isActive, tabs, modKey, onTabSwitch, onCloseTab,
+  tab, groupId, isActive, isActiveGroup, tabs, modKey, onTabSwitch, onCloseTab,
   onCloseOtherTabs, onCloseAllTabs, onCloseLeftTabs, onCloseRightTabs,
   onSplitTab, onMoveToNewWindow, onPinTab, onUnpinTab, onRestartPluginTab,
 }: {
   tab: TabInfo
   groupId: string
   isActive: boolean
+  isActiveGroup: boolean
   tabs: TabInfo[]
   modKey: string
   onTabSwitch: (tabId: string) => void
@@ -117,8 +122,11 @@ function SortableTabWithMenu({
   const t = useTranslations('tabContext')
   const readingWorkspacePath = useSettingStore(state => state.workspacePath)
   const assetsPath = useSettingStore(state => state.assetsPath)
-  const readOnly = useEditorReadingStore(state => Boolean(state.readOnlyFiles[readingKey(readingWorkspacePath, tab.path)]))
+  const generating = useArticleStore(state => state.aiGeneratingFilePath === tab.path)
+  const reading = useEditorReadingStore(state => Boolean(state.readOnlyFiles[readingKey(readingWorkspacePath, tab.path)]))
+  const readOnly = generating || reading
   const tReading = useTranslations('editor.readingMode')
+  const tDiskReload = useTranslations('editor.diskReload')
   const recordTypeT = useTranslations('record.mark.type')
   const locale = useLocale()
   const currentIndex = tabs.findIndex(item => item.id === tab.id)
@@ -131,11 +139,13 @@ function SortableTabWithMenu({
   const pluginView = pluginTab && plugin?.manifest.contributes.views?.find(view => view.id === pluginTab.viewId)
   const pluginState = pluginTab && workspaceId ? workspaceStates[workspaceId]?.[pluginTab.pluginId] : undefined
   const pluginIcon = pluginView?.icon
-  const displayName = plugin && pluginView ? resolvePluginViewTitle(plugin, pluginView, locale, pluginState?.settings) : tab.name
-  const canDetach = canOpenInEditorWindow(tab)
+  const pluginLabels = plugin && pluginView ? resolvePluginTabLabels(plugin, pluginView, locale, pluginState?.settings) : undefined
+  const displayName = pluginLabels?.title ?? tab.name
+  const canDetach = !generating && canOpenInEditorWindow(tab)
   const canClose = tabs.length > 1 || tab.kind !== 'blank' || !tab.autoCreated
   const recordTypeLabel = isRecordTab ? recordTypeT(tab.markType || 'text') : ''
-  const baseTitle = isRecordTab ? `${recordTypeLabel}: ${tab.name}` : tab.kind === 'blank' || tab.kind === 'browser' || pluginTab ? displayName : tab.path
+  const tabTooltip = pluginLabels?.tooltip ?? displayName
+  const baseTitle = isRecordTab ? `${recordTypeLabel}: ${tab.name}` : tab.kind === 'blank' || tab.kind === 'browser' || pluginTab ? tabTooltip : tab.path
   const hasClosableOtherTabs = tabs.some(item => item.id !== tab.id && !item.pinned)
   const hasClosableLeftTabs = tabs.slice(0, currentIndex).some(item => !item.pinned)
   const hasClosableRightTabs = tabs.slice(currentIndex + 1).some(item => !item.pinned)
@@ -166,6 +176,7 @@ function SortableTabWithMenu({
           {...attributes}
           {...listeners}
         >
+          {currentIndex > 0 && <span aria-hidden="true" className="pointer-events-none absolute inset-y-3 start-0 w-px bg-border" />}
           {tab.kind === 'blank' ? (
             <FilePlus2 className={cn('size-4 shrink-0', isActive && 'text-primary')} />
           ) : tab.kind === 'browser' ? (
@@ -212,7 +223,12 @@ function SortableTabWithMenu({
           <ContextMenuItem onClick={() => onRestartPluginTab(tab.id)}><RotateCw />{t('restartPluginTab', { name: displayName })}</ContextMenuItem>
         </ContextMenuGroup><ContextMenuSeparator /></>}
         <ContextMenuGroup>
-          {readOnly && (
+          {isActiveGroup && isActive && canDetach && (
+            <ContextMenuItem onClick={() => emitter.emit('editor-reload-from-disk', { path: tab.path })}>
+              <RotateCw />{tDiskReload('action')}
+            </ContextMenuItem>
+          )}
+          {reading && !generating && (
             <ContextMenuItem onClick={() => {
               if (!useEditorReadingStore.getState().setReadOnly(readingWorkspacePath, tab.path, false)) {
                 toast.error(tReading('busy'))
@@ -277,11 +293,11 @@ export function TabBar({
     if (!isPluginEnabledInWorkspace(plugin, state) || !isPluginDisplayVisible(pluginSettings, plugin.manifest.id, 'editor-tab')) return []
     return (plugin.manifest.contributes.views ?? [])
       .filter(view => (view.location as string) === 'editor-tab')
-      .map(view => ({ plugin, view, title: resolvePluginViewTitle(plugin, view, locale, state?.settings) }))
+      .map(view => ({ plugin, view, title: resolvePluginTabLabels(plugin, view, locale, state?.settings).tooltip }))
   }).sort((a, b) => ((a.view as { order?: number }).order ?? 0) - ((b.view as { order?: number }).order ?? 0)
     || a.plugin.manifest.id.localeCompare(b.plugin.manifest.id)
     || a.view.id.localeCompare(b.view.id))
-  const [currentPlatform, setCurrentPlatform] = useState('')
+  const currentPlatform = useDesktopPlatform()
   const [canUndo, setCanUndo] = useState(false)
   const [canRedo, setCanRedo] = useState(false)
   const [scrollIndicator, setScrollIndicator] = useState({ left: 0, width: 0, visible: false })
@@ -296,6 +312,9 @@ export function TabBar({
     setTabListDropRef(node)
   }, [setTabListDropRef])
   const activeTab = tabs.find(tab => tab.id === activeTabId)
+  const showTabHistory = isActiveGroup && showEditorUndoRedo && !!activeTab
+    && activeTab.kind !== 'blank' && activeTab.kind !== 'plugin' && activeTab.kind !== 'browser'
+    && activeTab.kind !== 'record' && !isRecordTabPath(activeTab.path)
   const canSplit = tabs.length > 1 && Boolean(activeTab)
   const canCloseActiveTab = Boolean(activeTab && (
     tabs.length > 1 || activeTab.kind !== 'blank' || !activeTab.autoCreated || canCloseGroup
@@ -306,22 +325,21 @@ export function TabBar({
   const modKey = currentPlatform === 'macos' ? '⌘' : 'Ctrl+'
 
   const queryCanUndoRedo = useCallback(() => {
-    if (!isActiveGroup) return
+    if (!showTabHistory) return
+    let answered = false
     const resolve = (value: { undo: boolean; redo: boolean }) => {
+      answered = true
       setCanUndo(value.undo)
       setCanRedo(value.redo)
     }
     if (activeCanvasId) emitter.emit('canvas-can-undo-redo', { canvasId: activeCanvasId, resolve })
     else emitter.emit('editor-can-undo-redo', { resolve })
-  }, [activeCanvasId, isActiveGroup])
+    if (!answered) resolve({ undo: false, redo: false })
+  }, [activeCanvasId, showTabHistory])
 
   useEffect(() => {
-    try { setCurrentPlatform(platform()) } catch { setCurrentPlatform('') }
-  }, [])
-
-  useEffect(() => {
+    if (!showTabHistory) return
     queryCanUndoRedo()
-    if (!isActiveGroup) return
     const handleChange = (value: { undo: boolean; redo: boolean }) => {
       setCanUndo(value.undo)
       setCanRedo(value.redo)
@@ -332,7 +350,7 @@ export function TabBar({
     }
     emitter.on('editor-undo-redo-changed', handleChange)
     return () => emitter.off('editor-undo-redo-changed', handleChange)
-  }, [activeCanvasId, isActiveGroup, queryCanUndoRedo])
+  }, [activeCanvasId, activeTabId, showTabHistory, queryCanUndoRedo])
 
   useEffect(() => {
     if (!activeTabId) return
@@ -347,12 +365,14 @@ export function TabBar({
     const target = tabListRef.current
     if (!target) return
     const { clientWidth, scrollLeft, scrollWidth } = target
-    if (scrollWidth <= clientWidth) {
+    const scrollRange = scrollWidth - clientWidth
+    if (scrollRange <= 0 || clientWidth === 0) {
       setScrollIndicator({ left: 0, width: 0, visible: false })
       return
     }
-    const width = Math.max(24, clientWidth * (clientWidth / scrollWidth))
-    const left = (scrollLeft / (scrollWidth - clientWidth)) * (clientWidth - width)
+    const width = Math.min(clientWidth, Math.max(24, clientWidth * (clientWidth / scrollWidth)))
+    const progress = Math.max(0, Math.min(1, scrollLeft / scrollRange))
+    const left = progress * (clientWidth - width)
     setScrollIndicator(current => ({ left, width, visible: show || current.visible }))
     if (!show) return
     if (scrollIndicatorTimerRef.current !== null) window.clearTimeout(scrollIndicatorTimerRef.current)
@@ -369,11 +389,12 @@ export function TabBar({
     observer.observe(target)
     Array.from(target.children).forEach(child => observer.observe(child))
     updateScrollIndicator(false)
-    return () => {
-      observer.disconnect()
-      if (scrollIndicatorTimerRef.current !== null) window.clearTimeout(scrollIndicatorTimerRef.current)
-    }
-  }, [tabs, updateScrollIndicator])
+    return () => observer.disconnect()
+  }, [isActiveGroup, tabs, updateScrollIndicator])
+
+  useEffect(() => () => {
+    if (scrollIndicatorTimerRef.current !== null) window.clearTimeout(scrollIndicatorTimerRef.current)
+  }, [])
 
   useEffect(() => {
     const target = tabListRef.current
@@ -389,6 +410,7 @@ export function TabBar({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (useInitialSetupStore.getState().visible) return
       if (
         !isActiveGroup
         || event.defaultPrevented
@@ -397,10 +419,11 @@ export function TabBar({
         || event.shiftKey
         || !(event.metaKey || event.ctrlKey)
         || event.key.toLowerCase() !== 'w'
+        || desktopShortcutBlocked(event)
       ) return
       event.preventDefault()
       event.stopPropagation()
-      if (event.repeat) return
+      if (event.repeat || !useSidebarStore.getState().centerPanelVisible) return
       if (!canCloseActiveTab) {
         if (checkIsTauri()) void getCurrentWindow().hide()
         return
@@ -420,10 +443,10 @@ export function TabBar({
 
   return (
     <div className="flex h-12 shrink-0 items-center border-b bg-background">
-      {isActiveGroup && showEditorUndoRedo && activeTab && activeTab.kind !== 'record' && activeTab.kind !== 'blank' && activeTab.kind !== 'plugin' && activeTab.kind !== 'browser' && (
+      {showTabHistory && (
         <div className="flex shrink-0 items-center gap-0.5 border-r px-1">
-          <TooltipButton icon={<Undo2 />} tooltipText={`${t('undo')} (${modKey}Z)`} side="bottom" buttonClassName="size-7" disabled={!canUndo} onClick={() => runUndoRedo(false)} />
-          <TooltipButton icon={<Redo2 />} tooltipText={`${t('redo')} (${modKey}Shift+Z)`} side="bottom" buttonClassName="size-7" disabled={!canRedo} onClick={() => runUndoRedo(true)} />
+          <TooltipButton icon={<Undo2 />} tooltipText={t('undo')} shortcut={`${modKey}Z`} side="bottom" buttonClassName="size-7" disabled={!canUndo} onClick={() => runUndoRedo(false)} />
+          <TooltipButton icon={<Redo2 />} tooltipText={t('redo')} shortcut={currentPlatform === 'macos' ? '⇧⌘Z' : 'Ctrl+Shift+Z'} side="bottom" buttonClassName="size-7" disabled={!canRedo} onClick={() => runUndoRedo(true)} />
         </div>
       )}
       <div className="tab-scrollbar-wrapper min-w-0 flex-1 self-stretch">
@@ -435,7 +458,7 @@ export function TabBar({
           <SortableContext items={sortableIds} strategy={horizontalListSortingStrategy}>
             {tabs.map(tab => (
               <MemoizedSortableTabWithMenu
-                key={tab.id} tab={tab} groupId={groupId} isActive={activeTabId === tab.id} localizationRevision={localizationRevision}
+                key={tab.id} tab={tab} groupId={groupId} isActive={activeTabId === tab.id} isActiveGroup={isActiveGroup} localizationRevision={localizationRevision}
                 tabs={tabs} modKey={modKey} onTabSwitch={onTabSwitch} onCloseTab={onCloseTab}
                 onCloseOtherTabs={onCloseOtherTabs} onCloseAllTabs={onCloseAllTabs}
                 onCloseLeftTabs={onCloseLeftTabs} onCloseRightTabs={onCloseRightTabs}
@@ -463,7 +486,7 @@ export function TabBar({
           )}
         </div>
         {scrollIndicator.width > 0 && (
-          <div className={cn('tab-scrollbar-track', scrollIndicator.visible && 'is-scrolling')}>
+          <div aria-hidden="true" className={cn('tab-scrollbar-track', scrollIndicator.visible && 'is-scrolling')}>
             <div
               className="tab-scrollbar-thumb"
               style={{ width: scrollIndicator.width, transform: `translateX(${scrollIndicator.left}px)` }}

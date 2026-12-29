@@ -3,12 +3,19 @@ export interface LocalMcpConnection {
   name: string
   createdAt: number
   lastUsedAt: number
+  permission: 'read' | 'write' | 'full'
+  folder?: string
+  workspace?: string
+  expiresAt?: number
+  activity: [number, string][]
 }
 
 export interface LocalMcpStatus {
   enabled: boolean
+  tls?: { cert: string; key: string } | null
   ready: boolean
   port: number
+  host: string
   serverError?: string | null
 }
 

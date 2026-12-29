@@ -35,6 +35,7 @@ class AndroidCloudFolderRootArgs {
 
 @InvokeArg
 class AndroidCloudFolderFileArgs {
+    var expectedSha: String? = null
     lateinit var rootUri: String
     lateinit var key: String
     var scope: String = "sync"
@@ -42,6 +43,7 @@ class AndroidCloudFolderFileArgs {
 
 @InvokeArg
 class AndroidCloudFolderWriteArgs {
+    var expectedSha: String? = null
     lateinit var rootUri: String
     lateinit var key: String
     lateinit var contentBase64: String
@@ -87,6 +89,7 @@ class CloudFolderPlugin(private val activity: Activity) : Plugin(activity) {
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "NoteGenSecureStorageKey"
         private const val GCM_TAG_LENGTH = 128
+        private val bm25CacheNames = setOf("bm25.db", "bm25.db-wal", "bm25.db-shm", "bm25.db-journal")
     }
 
     private fun folderOperationLock(rootUri: String, scope: String): Any {
@@ -239,13 +242,13 @@ class CloudFolderPlugin(private val activity: Activity) : Plugin(activity) {
         runAsync(invoke) {
             val args = invoke.parseArgs(AndroidCloudFolderWriteArgs::class.java)
             synchronized(folderOperationLock(args.rootUri, args.scope)) {
-                val segments = normalizedSegments(args.key)
+                val segments = syncFileSegments(args.key, args.scope)
                 val base = resolveBase(args.rootUri, args.scope, true)
                     ?: throw IllegalStateException("Unable to create the NoteGen sync directory")
                 val parent = resolveDirectory(base, segments.dropLast(1), true)
                     ?: throw IllegalStateException("Unable to create the cloud folder path")
                 val bytes = Base64.decode(args.contentBase64, Base64.DEFAULT)
-                val file = writeBytes(parent, segments.last(), bytes)
+                val file = writeBytes(parent, segments.last(), bytes, args.expectedSha)
                 fileMetadata(args.key, file, sha256(bytes))
             }
         }
@@ -255,14 +258,16 @@ class CloudFolderPlugin(private val activity: Activity) : Plugin(activity) {
     fun readFile(invoke: Invoke) {
         runAsync(invoke) {
             val args = invoke.parseArgs(AndroidCloudFolderFileArgs::class.java)
-            val file = resolveFile(args.rootUri, args.scope, args.key) ?: return@runAsync null
-            val bytes = readBytes(file)
-            mapOf(
-                "contentBase64" to Base64.encodeToString(bytes, Base64.NO_WRAP),
-                "size" to bytes.size.toLong(),
-                "modifiedAt" to file.lastModified(),
-                "etag" to sha256(bytes)
-            )
+            synchronized(folderOperationLock(args.rootUri, args.scope)) {
+                val file = resolveFile(args.rootUri, args.scope, args.key) ?: return@synchronized null
+                val bytes = readBytes(file)
+                mapOf(
+                    "contentBase64" to Base64.encodeToString(bytes, Base64.NO_WRAP),
+                    "size" to bytes.size.toLong(),
+                    "modifiedAt" to file.lastModified(),
+                    "etag" to sha256(bytes)
+                )
+            }
         }
     }
 
@@ -273,6 +278,8 @@ class CloudFolderPlugin(private val activity: Activity) : Plugin(activity) {
             synchronized(folderOperationLock(args.rootUri, args.scope)) {
                 val file = resolveFile(args.rootUri, args.scope, args.key) ?: return@synchronized true
                 if (!file.isFile) throw IllegalStateException("Cloud sync target is not a file")
+                val expected = args.expectedSha
+                if (expected != null && sha256(file) != expected) throw IllegalStateException("SYNC_SWITCH_STALE")
                 if (!file.delete()) throw IllegalStateException("Failed to delete the cloud sync file")
                 true
             }
@@ -290,7 +297,9 @@ class CloudFolderPlugin(private val activity: Activity) : Plugin(activity) {
             val files = mutableListOf<Map<String, Any>>()
             if (start.isFile) {
                 val key = prefix ?: start.name.orEmpty()
-                files.add(fileMetadata(key, start, sha256(readBytes(start))))
+                if (args.scope != "workspace" || start.name.orEmpty().lowercase() !in bm25CacheNames) {
+                    files.add(fileMetadata(key, start, sha256(start)))
+                }
             } else {
                 val initialPath = prefix?.trim('/') ?: ""
                 collectFiles(start, initialPath, args.scope, files)
@@ -414,7 +423,7 @@ class CloudFolderPlugin(private val activity: Activity) : Plugin(activity) {
                     visit(child, if (path.isEmpty()) name else "$path/$name", visible && !name.startsWith('.'))
                 }
             } else if (current.isFile) {
-                val hash = sha256(readBytes(current))
+                val hash = sha256(current)
                 entries.add(listOf("file", path, current.uri.toString(), hash))
                 if (visible) files.add(mapOf("path" to if (path.isEmpty()) key else "$key/$path", "hash" to hash))
             } else {
@@ -484,6 +493,14 @@ class CloudFolderPlugin(private val activity: Activity) : Plugin(activity) {
         return directory.listFiles().firstOrNull { it.name == name }
     }
 
+    private fun syncFileSegments(key: String, scope: String): List<String> {
+        val segments = normalizedSegments(key)
+        require(scope != "workspace" || segments.last().lowercase() !in bm25CacheNames) {
+            "The local BM25 cache is excluded from synchronization"
+        }
+        return segments
+    }
+
     private fun resolveDirectory(
         base: DocumentFile,
         segments: List<String>,
@@ -513,27 +530,77 @@ class CloudFolderPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun resolveFile(rootUri: String, scope: String, key: String): DocumentFile? {
-        val segments = normalizedSegments(key)
+        val segments = syncFileSegments(key, scope)
         val base = resolveBase(rootUri, scope, false) ?: return null
         val parent = resolveDirectory(base, segments.dropLast(1), false) ?: return null
-        val file = findChild(parent, segments.last()) ?: return null
+        val file = recoverDocument(parent, segments.last()) ?: return null
         if (!file.isFile) throw IllegalStateException("Cloud sync target is not a file")
         return file
     }
 
-    private fun writeBytes(parent: DocumentFile, name: String, bytes: ByteArray): DocumentFile {
-        val existing = findChild(parent, name)
-        if (existing != null && !existing.isFile) {
-            throw IllegalStateException("Cloud sync target is not a file")
+    private fun backupPrefix(name: String) = ".notegen-backup-" + sha256(name.toByteArray()) + "-"
+
+    private fun recoverDocument(parent: DocumentFile, name: String): DocumentFile? {
+        findChild(parent, name)?.let { return it }
+        val prefix = backupPrefix(name)
+        val backups = parent.listFiles().filter { it.name?.startsWith(prefix) == true }
+        if (backups.isEmpty()) return null
+        val backup = backups.singleOrNull() ?: throw IllegalStateException("SYNC_SWITCH_STALE")
+        // Interrupted between the two renames. Restore only a verified
+        // original to an absent path. Never remove a concurrently created file.
+        check(backup.isFile && backup.name == prefix + sha256(readBytes(backup)) &&
+            findChild(parent, name) == null && backup.renameTo(name) &&
+            backup.name == name && findChild(parent, name)?.uri == backup.uri) { "SYNC_SWITCH_STALE" }
+        return backup
+    }
+
+    // SAF has no compare-and-swap operation. Only truncate a new staging
+    // document. Providers may change names or URIs during renameTo().
+    private fun writeBytes(
+        parent: DocumentFile, name: String, bytes: ByteArray, expectedSha: String? = null
+    ): DocumentFile {
+        val existing = recoverDocument(parent, name)
+        check(existing == null || existing.isFile) { "Cloud sync target is not a file" }
+        val original = existing?.let { sha256(readBytes(it)) } ?: ""
+        check(expectedSha == null || expectedSha == original) { "SYNC_SWITCH_STALE" }
+        if (existing != null && original == sha256(bytes)) return existing
+
+        val backupName = backupPrefix(name) + original
+        val tempName = ".notegen-stage-" + UUID.randomUUID() + ".tmp"
+        val stage = parent.createFile("application/octet-stream", tempName)
+            ?: throw IllegalStateException("Failed to create cloud staging file")
+        check(stage.name == tempName && stage.uri != existing?.uri) { "Unsafe cloud staging document" }
+        var moved = false
+        try {
+            resolver.openOutputStream(stage.uri, "rwt").use { output ->
+                checkNotNull(output) { "Failed to open cloud staging file" }
+                output.write(bytes)
+                output.flush()
+            }
+            check(readBytes(stage).contentEquals(bytes)) { "Incomplete cloud staging file" }
+            if (existing != null) {
+                check(findChild(parent, name)?.uri == existing.uri && sha256(readBytes(existing)) == original &&
+                    findChild(parent, backupName) == null) { "SYNC_SWITCH_STALE" }
+                check(existing.renameTo(backupName)) { "Cloud folder cannot safely replace files" }
+                moved = true
+                check(existing.name == backupName && sha256(readBytes(existing)) == original) { "SYNC_SWITCH_STALE" }
+            }
+            check(findChild(parent, name) == null && stage.renameTo(name)) { "SYNC_SWITCH_STALE" }
+            check(stage.name == name && findChild(parent, name)?.uri == stage.uri &&
+                readBytes(stage).contentEquals(bytes)) { "Cloud file verification failed" }
+            if (existing != null) {
+                check(sha256(readBytes(existing)) == original && existing.delete()) { "SYNC_SWITCH_STALE" }
+            }
+            return stage
+        } catch (error: Exception) {
+            // Never delete a renamed document: the provider might have
+            // installed it despite reporting failure.
+            if (moved && existing != null && existing.name == backupName && findChild(parent, name) == null) {
+                runCatching { existing.renameTo(name) }
+            }
+            if (stage.name == tempName) runCatching { stage.delete() }
+            throw error
         }
-        val target = existing ?: parent.createFile("application/octet-stream", name)
-            ?: throw IllegalStateException("Failed to create cloud sync file: $name")
-        resolver.openOutputStream(target.uri, "rwt").use { output ->
-            if (output == null) throw IllegalStateException("Failed to open cloud sync file for writing")
-            output.write(bytes)
-            output.flush()
-        }
-        return target
     }
 
     private fun readBytes(file: DocumentFile): ByteArray {
@@ -550,12 +617,13 @@ class CloudFolderPlugin(private val activity: Activity) : Plugin(activity) {
     ) {
         for (entry in directory.listFiles()) {
             val name = entry.name ?: continue
+            if (name.startsWith(".notegen-stage-") || name.startsWith(".notegen-backup-")) continue
             if (scope == "workspace" && name.startsWith('.')) continue
             val key = if (relativePath.isEmpty()) name else "$relativePath/$name"
             if (entry.isDirectory) {
                 collectFiles(entry, key, scope, files)
-            } else if (entry.isFile) {
-                files.add(fileMetadata(key, entry, sha256(readBytes(entry))))
+            } else if (entry.isFile && (scope != "workspace" || name.lowercase() !in bm25CacheNames)) {
+                files.add(fileMetadata(key, entry, sha256(entry)))
             }
         }
     }
@@ -567,6 +635,21 @@ class CloudFolderPlugin(private val activity: Activity) : Plugin(activity) {
             "modifiedAt" to file.lastModified(),
             "etag" to etag
         )
+    }
+
+    private fun sha256(file: DocumentFile): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val stream = resolver.openInputStream(file.uri)
+            ?: throw IllegalStateException("Failed to open cloud sync file for reading")
+        stream.use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun sha256(bytes: ByteArray): String {

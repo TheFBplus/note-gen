@@ -1,4 +1,5 @@
 'use client'
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { useState, useEffect } from 'react';
 import { BaseDirectory, copyFile, exists, mkdir, readFile } from '@tauri-apps/plugin-fs';
 import useTagStore from "@/stores/tag";
@@ -17,23 +18,24 @@ import { useTranslations } from 'next-intl';
 import { uploadImage } from '@/lib/imageHosting';
 import { getImageRecognitionProgressText } from '@/lib/image-recognition-progress';
 
-export function ChatClipboard({chat}: { chat: Chat }) {
+export function ChatClipboard({ chat, archived }: { chat: Chat; archived: boolean }) {
   const [loading, setLoading] = useState(false)
   const [type] = useState<'image' | 'text'>(chat.image ? 'image' : 'text')
   const [countdown, setCountdown] = useState(5) // 5 seconds countdown
-  const [isCountingDown, setIsCountingDown] = useState(!chat.inserted) // Start countdown if not recorded
+  const isCountingDown = !archived && !chat.inserted
   const { currentTagId, fetchTags, getCurrentTag } = useTagStore()
   const { primaryModel, enableImageRecognition } = useSettingStore()
   const { fetchMarks, addQueue, setQueue, removeQueue } = useMarkStore()
   const { updateInsert, deleteChat } = useChatStore()
   const t = useTranslations()
-  
+
+  if (useInputsChanged([chat.id, chat.inserted, deleteChat, isCountingDown])) {
+    setCountdown(5)
+  }
+
   useEffect(() => {
-    if (chat.inserted) {
-      setIsCountingDown(false);
-      return;
-    }
-    
+    if (!isCountingDown) return
+
     const timer = setTimeout(() => {
       if (!chat.inserted) {
         deleteChat(chat.id);
@@ -41,7 +43,7 @@ export function ChatClipboard({chat}: { chat: Chat }) {
     }, 5000);
     
     return () => clearTimeout(timer);
-  }, [chat.id, chat.inserted, deleteChat]);
+  }, [chat.id, chat.inserted, deleteChat, isCountingDown]);
   
   useEffect(() => {
     if (!isCountingDown) return;
@@ -55,12 +57,6 @@ export function ChatClipboard({chat}: { chat: Chat }) {
     return () => clearInterval(interval);
   }, [countdown, isCountingDown]);
   
-  useEffect(() => {
-    if (chat.inserted) {
-      setIsCountingDown(false);
-    }
-  }, [chat.inserted]);
-
   async function handleInset() {
     setLoading(true)
     const queueId = uuid()
@@ -146,7 +142,7 @@ export function ChatClipboard({chat}: { chat: Chat }) {
           )}
         </p>
         <LocalImage src={chat.image} alt="" width={0} height={0} className="max-h-96 max-w-96 w-auto mt-2 mb-3 border-8 rounded" />
-        <MessageControl chat={chat}>
+        <MessageControl chat={chat} archived={archived}>
           {
             loading ? 
               <Button variant={"ghost"} size="sm" disabled>
@@ -173,7 +169,7 @@ export function ChatClipboard({chat}: { chat: Chat }) {
           )}
         </p>
         <p className='text-zinc-500'>{chat.content}</p>
-        <MessageControl chat={chat}>
+        <MessageControl chat={chat} archived={archived}>
           {
             chat.inserted ? 
               <Button variant={"ghost"} size="sm" disabled>

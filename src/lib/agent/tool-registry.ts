@@ -3,7 +3,7 @@ import { withToolDisplayTitle } from './tool-display'
 import useArticleStore from '@/stores/article'
 import { useMcpStore } from '@/stores/mcp'
 import { callTool as callMcpTool } from '@/lib/mcp/tools'
-import { normalizeMcpToolResult } from '@/lib/mcp/result-normalizer'
+import { normalizeMcpToolResult, readMcpPage } from '@/lib/mcp/result-normalizer'
 import { buildMcpAgentToolCatalog } from '@/lib/mcp/agent-tools'
 import { mcpServerManager } from '@/lib/mcp/server-manager'
 import { skillManager } from '@/lib/skills'
@@ -29,6 +29,7 @@ import {
 import {
   listMarkdownFilesTool,
   readMarkdownFileTool,
+  readNoteFileSnapshot,
   openMarkdownFileTool,
   createFileTool,
   updateMarkdownFileTool,
@@ -46,7 +47,7 @@ import { saveMemoryTool, listMemoriesTool, deleteMemoryTool, clearMemoriesTool }
 import { attachmentTools } from './tools/attachment-tools'
 import { skillRuntimeTools } from './tools/skill-runtime-tools'
 import { skillArtifactTools } from './tools/skill-artifact-tools'
-import { getSkillRuntimeContext } from '@/lib/skills/runtime'
+import { getSkillTaskContext, getSkillWorkspaceIdentity } from '@/lib/skills/runtime'
 import { isMobileDevice } from '@/lib/check'
 import { imageTools } from './tools/image-tools'
 import { canvasTools } from './tools/canvas-tools'
@@ -55,9 +56,9 @@ import { askUserQuestionTool } from './tools/ask-user-question'
 import { showUiTool } from './tools/show-ui'
 import { renderResponseTool } from './tools/render-response'
 import { knowledgeTools } from './tools/knowledge-tools'
+import { conversationTools } from './tools/conversation-tools'
+import { scheduleTools } from './tools/schedule-tools'
 import {
-  executeRegisteredSkillScript,
-  executeSkillScriptTool,
   installSkillDependencies,
   installSkillPythonDependenciesTool,
 } from './tools/system-tools'
@@ -71,9 +72,10 @@ import type {
   ToolResult,
 } from './types'
 import type { EditorTransactionInput } from './editor-adapter'
-import { buildEditorChange, prepareEditorLineTransaction } from './editor-adapter'
+import { buildEditorChange, prepareEditorLineTransaction, preserveEditorLineStructure } from './editor-adapter'
 import {
   ensureSafeWorkspaceRelativePath,
+  getWorkspacePath,
   toWorkspaceRelativePath,
 } from '@/lib/workspace'
 
@@ -86,9 +88,9 @@ const EMPTY_SCHEMA: JsonSchema = {
 
 export const LOADED_SKILL_TOOL_NAMES = new Set([
   'skill_read_resource',
-  'skill_execute_script',
+  'skill_exec_command',
   'skill_install_python_dependencies',
-  'skill_run_code',
+  'skill_install_program',
   'skill_install_node_dependencies',
   'skill_inspect_environment',
   'skill_prepare_inputs',
@@ -143,7 +145,7 @@ function rejectGeneratedSkillRuntimeFile(input: Record<string, unknown>): AgentT
     ok: false,
     message: [
       `已阻止在笔记工作区创建或修改 Skill 运行时代码：${filePath}。`,
-      '已安装的 Skill 资源是只读的；请使用 skill_read_resource 读取，通过 skill_execute_script 执行已注册脚本，或通过 skill_run_code 审批并运行任务代码。',
+      '已安装的 Skill 资源是只读的；请使用 skill_read_resource 读取，通过 skill_exec_command 审批并执行脚本或任务代码。',
     ].join('\n'),
     error: 'RESERVED_SKILL_RUNTIME_PATH',
   }
@@ -297,96 +299,157 @@ export interface EditorApprovalPreview {
   previewParams: Record<string, unknown>
   originalContent: string
   modifiedContent: string
-  filePath?: string
+  kind: 'editor' | 'file'
+  operation?: 'create' | 'update' | 'delete'
+  filePath: string
+  version?: number
+  baseContent?: string
+  parseInlineMarkdown?: boolean
   from?: number
   to?: number
+}
+
+const EDIT_PREVIEW_TOOLS = new Set([
+  'editor_apply_transaction', 'editor_replace_lines', 'editor_replace_range', 'editor_insert_at_cursor',
+  'note_create_file', 'note_update_file', 'note_delete_file',
+])
+
+export function hasFileEditPreview(toolName: string) {
+  return EDIT_PREVIEW_TOOLS.has(toolName)
 }
 
 export async function buildEditorApprovalPreview(
   toolName: string,
   input: Record<string, unknown>
 ): Promise<EditorApprovalPreview | undefined> {
-  if (!['editor_apply_transaction', 'editor_replace_lines', 'editor_replace_range'].includes(toolName)) {
-    return undefined
-  }
+  if (!hasFileEditPreview(toolName)) return undefined
 
-  if (toolName === 'editor_replace_range') {
-    const from = typeof input.from === 'number' ? Math.max(0, input.from) : undefined
-    const to = typeof input.to === 'number' && from !== undefined
-      ? Math.max(from, input.to)
-      : undefined
-    const replacement = typeof input.content === 'string' ? input.content : undefined
-    if (from === undefined || to === undefined || replacement === undefined) {
-      return undefined
-    }
-
-    const selectionResult = await getEditorSelectionTool.execute({})
-    const selection = selectionResult.data && typeof selectionResult.data === 'object'
-      ? selectionResult.data as { text?: unknown; from?: unknown; to?: unknown }
-      : undefined
-    const selectedText = selection?.from === from && selection?.to === to && typeof selection.text === 'string'
-      ? selection.text
-      : ''
-
+  if (toolName.startsWith('note_')) {
+    const workspaceIdentity = getSkillWorkspaceIdentity(await getWorkspacePath())
+    const filePath = await normalizeAgentWorkspacePath(getRequestedFilePath(input))
+    const original = await readNoteFileSnapshot(filePath)
+    if (getSkillWorkspaceIdentity(await getWorkspacePath()) !== workspaceIdentity) throw new Error('WORKSPACE_CHANGED')
+    const operation = toolName === 'note_create_file' ? 'create' : toolName === 'note_delete_file' ? 'delete' : 'update'
+    if (operation !== 'create' && original === undefined) throw new Error('FILE_NOT_FOUND')
+    const modifiedContent = operation === 'delete' ? '' : asString(input.content)
     return {
-      previewParams: input,
-      originalContent: selectedText,
-      modifiedContent: replacement,
-      filePath: useArticleStore.getState().activeFilePath || (
-        typeof input.filePath === 'string' ? input.filePath : undefined
-      ),
-      from,
-      to,
+      kind: 'file', operation, filePath,
+      originalContent: original ?? '', modifiedContent,
+      baseContent: original,
+      previewParams: operation === 'create'
+        ? { ...input, workspaceIdentity, fileName: filePath.split('/').pop(), folderPath: filePath.includes('/') ? filePath.slice(0, filePath.lastIndexOf('/')) : undefined }
+        : { ...input, workspaceIdentity, filePath, expectedContent: original },
     }
   }
 
+  const filePath = asString(input.filePath)
+  if (!targetsActiveEditor(filePath)) throw new Error('EDITOR_TARGET_CHANGED')
   const stateResult = await getEditorContentTool.execute({})
-  if (!stateResult.success || !stateResult.data || typeof stateResult.data !== 'object') {
-    return undefined
+  if (!targetsActiveEditor(filePath)) throw new Error('EDITOR_TARGET_CHANGED')
+  const state = asObject(stateResult.data)
+  if (!stateResult.success || typeof state.markdown !== 'string' || typeof state.version !== 'number') {
+    throw new Error('EDITOR_UNAVAILABLE')
   }
-
-  const state = stateResult.data as { markdown?: unknown }
-  if (typeof state.markdown !== 'string') {
-    return undefined
-  }
-
   const before = state.markdown
-  let after = before
+  const version = typeof input.version === 'number' ? input.version : state.version
+  let previewParams: Record<string, unknown> = { ...input, filePath, version }
 
-  if (toolName === 'editor_apply_transaction') {
-    const transaction = input as unknown as EditorTransactionInput
-    if (!Array.isArray(transaction.operations) || transaction.operations.length === 0) {
-      return undefined
+  if (toolName === 'editor_replace_range' || toolName === 'editor_insert_at_cursor') {
+    const selection = asObject(state.selection)
+    const selectionFrom = typeof selection.from === 'number' ? selection.from : undefined
+    const selectionTo = typeof selection.to === 'number' ? selection.to : undefined
+    const replacingSelection = toolName === 'editor_replace_range' || input.replaceSelection === true
+    const from = toolName === 'editor_replace_range' ? input.from : replacingSelection ? selectionFrom : selectionTo
+    const to = toolName === 'editor_replace_range' ? input.to : selectionTo
+    if (typeof from !== 'number' || typeof to !== 'number' || !Number.isInteger(from) || !Number.isInteger(to)
+      || from < 0 || to < from || typeof input.content !== 'string') throw new Error('INVALID_EDITOR_RANGE')
+    if (replacingSelection && (selectionFrom !== from || selectionTo !== to || typeof selection.text !== 'string')) {
+      throw new Error('EDITOR_SELECTION_CHANGED')
     }
-    const prepared = prepareEditorLineTransaction(before, transaction.operations)
-    if (!prepared.ok) {
-      return undefined
-    }
-    after = prepared.markdown
-  } else if (toolName === 'editor_replace_lines') {
-    const startLine = typeof input.startLine === 'number' ? input.startLine : 1
-    const endLine = typeof input.endLine === 'number' ? input.endLine : startLine
-    const replacement = typeof input.replaceContent === 'string' ? input.replaceContent : ''
-    const lines = before.split('\n')
-    lines.splice(
-      Math.max(0, startLine - 1),
-      Math.max(0, endLine - startLine + 1),
-      ...replacement.split('\n')
-    )
-    after = lines.join('\n')
+    const originalContent = replacingSelection ? asString(selection.text) : ''
+    previewParams = toolName === 'editor_insert_at_cursor'
+      ? { ...previewParams, ...(replacingSelection ? { expectedSelection: originalContent } : { position: from }) }
+      : previewParams
+    return { kind: 'editor', filePath, version, baseContent: before, previewParams,
+      originalContent, modifiedContent: input.content, from, to,
+      parseInlineMarkdown: toolName === 'editor_insert_at_cursor' }
   }
 
-  if (after === before) {
+  let after: string
+  if (toolName === 'editor_apply_transaction') {
+    if (!Array.isArray(input.operations)) throw new Error('INVALID_EDITOR_TRANSACTION')
+    const prepared = prepareEditorLineTransaction(before, input.operations)
+    if (!prepared.ok) throw new Error(prepared.error)
+    after = prepared.markdown
+    previewParams = { ...previewParams, operations: prepared.orderedOperations.map(operation =>
+      operation.type === 'replace_lines' ? { ...operation, preserveListStructure: false } : operation) }
+  } else {
+    const startLine = input.startLine
+    const endLine = input.endLine
+    if (typeof startLine !== 'number' || typeof endLine !== 'number' || typeof input.replaceContent !== 'string') {
+      throw new Error('INVALID_EDITOR_TRANSACTION')
+    }
+    const prepared = prepareEditorLineTransaction(before, [{ type: 'replace_lines', startLine, endLine,
+      content: input.replaceContent, preserveListStructure: input.preserveListStructure }])
+    if (!prepared.ok) throw new Error(prepared.error)
+    after = prepared.markdown
+    previewParams = { ...previewParams, replaceContent: prepared.orderedOperations[0].content, preserveListStructure: false }
+  }
+  return { kind: 'editor', filePath, version, baseContent: before, previewParams,
+    originalContent: before, modifiedContent: after }
+}
+
+/** Approval and execution must refer to the same document revision and target. */
+export async function validateEditApprovalPreview(preview: EditorApprovalPreview): Promise<AgentToolResult | undefined> {
+  const stale = (error: string): AgentToolResult => ({ ok: false, error,
+    message: '内容或编辑位置已变化，本次改动未应用。请基于当前内容重新生成差异。' })
+  if (preview.kind === 'file') {
+    if (getSkillWorkspaceIdentity(await getWorkspacePath()) !== preview.previewParams.workspaceIdentity) return stale('WORKSPACE_CHANGED')
+    const current = await readNoteFileSnapshot(preview.filePath)
+    if (current !== preview.baseContent) return stale('FILE_CONTENT_CHANGED')
+    if (preview.operation === 'create' && current !== undefined) return stale('FILE_ALREADY_EXISTS')
     return undefined
   }
+  if (!targetsActiveEditor(preview.filePath)) return stale('EDITOR_TARGET_CHANGED')
+  const result = await getEditorContentTool.execute({})
+  const state = asObject(result.data)
+  if (!targetsActiveEditor(preview.filePath) || state.markdown !== preview.baseContent || state.version !== preview.version) {
+    return stale('EDITOR_VERSION_MISMATCH')
+  }
+  if (preview.from !== undefined && preview.to !== undefined) {
+    const selection = asObject(state.selection)
+    if (typeof preview.previewParams.position === 'number') {
+      if (selection.to !== preview.from) return stale('EDITOR_SELECTION_CHANGED')
+    } else if (selection.from !== preview.from || selection.to !== preview.to || selection.text !== preview.originalContent) {
+      return stale('EDITOR_SELECTION_CHANGED')
+    }
+  }
+  return undefined
+}
 
+function unverifiedEditorWrite(filePath: string, before: string | undefined): AgentToolResult {
   return {
-    previewParams: input,
-    originalContent: before,
-    modifiedContent: after,
-    filePath: useArticleStore.getState().activeFilePath || (
-      typeof input.filePath === 'string' ? input.filePath : undefined
-    ),
+    ok: false,
+    message: '编辑操作已返回，暂时无法核对应用后的内容。请查看当前文件。',
+    error: 'EDITOR_CHANGE_VERIFICATION_FAILED',
+    changes: [{ ...buildEditorChange(filePath, before, undefined), reversible: false, outcome: 'unverified', summary: '编辑结果待核对' }],
+  }
+}
+
+/** A rejected command can still have dispatched steps before a plugin reported failure. */
+async function retainFailedEditorWrite(
+  result: AgentToolResult,
+  filePath: string,
+  before: string | undefined,
+): Promise<AgentToolResult> {
+  if (before === undefined || !targetsActiveEditor(filePath)) return result
+  const after = await readEditorMarkdown().catch(() => undefined)
+  if (!targetsActiveEditor(filePath) || after === undefined || after === before) return result
+  return {
+    ...result,
+    error: 'EDITOR_CHANGE_VERIFICATION_FAILED',
+    message: '编辑器内容发生了变化，应用结果需要核对。请查看实际差异。',
+    changes: [{ ...buildEditorChange(filePath, before, after), outcome: 'unverified', summary: '编辑结果待核对' }],
   }
 }
 
@@ -468,25 +531,21 @@ async function executeEditorTransaction(input: Record<string, unknown>): Promise
   })
 
   const normalized = resultFromLegacy(replaceResult)
-  if (!targetsActiveEditor(transaction.filePath)) {
-    return {
-      ok: false,
-      message: '编辑期间活动编辑器已切换，无法安全验证事务结果。',
-      error: 'EDITOR_TARGET_CHANGED',
-    }
-  }
-  if (!normalized.ok) {
-    return normalized
-  }
+  if (!normalized.ok) return retainFailedEditorWrite(normalized, transaction.filePath, before)
+  if (!targetsActiveEditor(transaction.filePath)) return unverifiedEditorWrite(transaction.filePath, before)
 
   if (resultReportsNoChange(normalized)) {
     return normalized
   }
 
+  const actualAfter = await readEditorMarkdownAfterWrite(before)
+  if (!targetsActiveEditor(transaction.filePath) || actualAfter === undefined) {
+    return unverifiedEditorWrite(transaction.filePath, before)
+  }
   return {
     ...normalized,
-    changes: [
-      buildEditorChange(transaction.filePath || useArticleStore.getState().activeFilePath || 'current editor', before, after),
+    changes: actualAfter === before ? [] : [
+      buildEditorChange(transaction.filePath, before, actualAfter),
     ],
   }
 }
@@ -510,20 +569,20 @@ async function executeEditorLegacyWrite(input: Record<string, unknown>, legacy: 
     }
   }
 
-  const legacyResult = await legacy.execute(input as Record<string, any>)
+  const writeInput = before !== undefined && typeof input.startLine === 'number'
+    && typeof input.endLine === 'number' && typeof input.replaceContent === 'string'
+    && input.preserveListStructure !== false
+    ? {
+      ...input,
+      replaceContent: preserveEditorLineStructure(before, input.startLine, input.endLine, input.replaceContent),
+    }
+    : input
+  const legacyResult = await legacy.execute(writeInput)
   const normalized = resultFromLegacy(legacyResult)
 
-  if (!normalized.ok) {
-    return normalized
-  }
+  if (!normalized.ok) return retainFailedEditorWrite(normalized, requestedFilePath, before)
 
-  if (!targetsActiveEditor(requestedFilePath)) {
-    return {
-      ok: false,
-      message: '编辑期间活动编辑器已切换，无法安全验证结果。',
-      error: 'EDITOR_TARGET_CHANGED',
-    }
-  }
+  if (!targetsActiveEditor(requestedFilePath)) return unverifiedEditorWrite(requestedFilePath, before)
 
   const after = await readEditorMarkdownAfterWrite(before)
   if (before === after && before !== undefined) {
@@ -536,12 +595,8 @@ async function executeEditorLegacyWrite(input: Record<string, unknown>, legacy: 
       message: `${normalized.message}\n编辑器内容已是目标状态，无需重复修改。`,
     }
   }
-  if (before === undefined || after === undefined) {
-    return {
-      ok: false,
-      message: '编辑器操作已返回，但无法验证操作后的内容。为避免重复写入，已停止自动重试。',
-      error: 'EDITOR_CHANGE_VERIFICATION_FAILED',
-    }
+  if (before === undefined || after === undefined || !targetsActiveEditor(requestedFilePath)) {
+    return unverifiedEditorWrite(requestedFilePath, before)
   }
 
   return {
@@ -553,17 +608,7 @@ async function executeEditorLegacyWrite(input: Record<string, unknown>, legacy: 
 }
 
 async function readNoteContentForChange(filePath: string) {
-  if (!filePath) {
-    return undefined
-  }
-
-  const result = await readMarkdownFileTool.execute({ filePath })
-  if (!result.success || !result.data || typeof result.data !== 'object') {
-    return undefined
-  }
-
-  const data = result.data as { content?: string }
-  return typeof data.content === 'string' ? data.content : undefined
+  return filePath ? readNoteFileSnapshot(filePath) : undefined
 }
 
 async function executeReadFileFromEditor(input: Record<string, unknown>): Promise<AgentToolResult> {
@@ -733,12 +778,26 @@ function filePathFromCreateResult(input: Record<string, unknown>, result: AgentT
   return folderPath ? `${folderPath}/${fileName}` : fileName
 }
 
+function retainAppliedFileChange(result: AgentToolResult): AgentToolResult {
+  const applied = asObject(asObject(result.data).appliedChange)
+  if (typeof applied.filePath !== 'string') return result
+  return {
+    ...result,
+    error: 'FILE_CHANGE_VERIFICATION_FAILED',
+    message: '文件内容已修改，但界面状态未完成更新。请重新打开文件核对。',
+    changes: [{ ...buildFileChange({ target: applied.filePath,
+      before: typeof applied.before === 'string' ? applied.before : undefined,
+      after: typeof applied.after === 'string' ? applied.after : undefined,
+      summary: '文件改动待核对',
+      reversible: typeof applied.after === 'string',
+    }), outcome: 'unverified' }],
+  }
+}
+
 async function executeCreateFileWithChange(input: Record<string, unknown>): Promise<AgentToolResult> {
   const normalized = resultFromLegacy(await createFileTool.execute(input as Record<string, any>))
 
-  if (!normalized.ok) {
-    return normalized
-  }
+  if (!normalized.ok) return retainAppliedFileChange(normalized)
 
   if (resultReportsNoChange(normalized)) {
     return normalized
@@ -760,68 +819,24 @@ async function executeCreateFileWithChange(input: Record<string, unknown>): Prom
 async function executeUpdateFileWithChange(input: Record<string, unknown>): Promise<AgentToolResult> {
   const filePath = asString(input.filePath)
   if (targetsActiveEditor(filePath)) {
-    const stateResult = await getEditorContentTool.execute({})
-    if (!stateResult.success || !stateResult.data || typeof stateResult.data !== 'object') {
-      return resultFromLegacy(stateResult)
-    }
-
-    const state = stateResult.data as {
-      markdown?: unknown
-      totalLines?: unknown
-      version?: unknown
-    }
-    if (
-      typeof state.markdown !== 'string' ||
-      typeof state.totalLines !== 'number' ||
-      typeof state.version !== 'number'
-    ) {
-      return {
-        ok: false,
-        message: '当前编辑器状态不完整，无法安全更新文件。',
-        error: 'EDITOR_STATE_INCOMPLETE',
-      }
-    }
-
-    const before = state.markdown
-    const after = asString(input.content)
-    if (before === after) {
-      return {
-        ok: true,
-        message: `当前编辑器内容已是目标状态，无需重复更新: ${filePath}`,
-        data: { filePath, source: 'editor', unchanged: true },
-      }
-    }
-
-    const replaceResult = resultFromLegacy(await replaceEditorContentTool.execute({
-      startLine: 1,
-      endLine: state.totalLines,
-      replaceContent: after,
-      version: state.version,
-    }))
-    if (!replaceResult.ok) {
-      return replaceResult
-    }
-
     return {
-      ...replaceResult,
-      message: `已通过实时编辑器更新当前文件: ${filePath}`,
-      data: {
-        ...(replaceResult.data && typeof replaceResult.data === 'object' ? replaceResult.data : {}),
-        filePath,
-        source: 'editor',
-      },
-      changes: [
-        buildEditorChange(filePath, before, after),
-      ],
+      ok: false,
+      message: '本次改动未应用。当前笔记需要通过编辑器局部修改，请重新生成局部差异。',
+      error: 'ACTIVE_EDITOR_FULL_WRITE_BLOCKED',
     }
   }
 
   const before = await readNoteContentForChange(filePath)
+  if (targetsActiveEditor(filePath)) {
+    return {
+      ok: false,
+      message: '目标笔记已切换为活动编辑器，已取消文件覆盖。请改用局部编辑工具。',
+      error: 'ACTIVE_EDITOR_FULL_WRITE_BLOCKED',
+    }
+  }
   const normalized = resultFromLegacy(await updateMarkdownFileTool.execute(input as Record<string, any>))
 
-  if (!normalized.ok) {
-    return normalized
-  }
+  if (!normalized.ok) return retainAppliedFileChange(normalized)
 
   if (resultReportsNoChange(normalized)) {
     return normalized
@@ -845,9 +860,7 @@ async function executeDeleteFileWithChange(input: Record<string, unknown>): Prom
   const before = await readNoteContentForChange(filePath)
   const normalized = resultFromLegacy(await deleteMarkdownFileTool.execute(input as Record<string, any>))
 
-  if (!normalized.ok) {
-    return normalized
-  }
+  if (!normalized.ok) return retainAppliedFileChange(normalized)
 
   const alreadyAbsent = Boolean(
     normalized.data &&
@@ -866,7 +879,7 @@ async function executeDeleteFileWithChange(input: Record<string, unknown>): Prom
         target: filePath,
         before,
         summary: `删除文件 ${filePath}`,
-        reversible: Boolean(before),
+        reversible: before !== undefined,
       }),
     ],
   }
@@ -1045,7 +1058,7 @@ async function executeStructuralToolWithChange(
 const editorApplyTransactionTool: AgentTool = {
   name: 'editor_apply_transaction',
   title: '应用编辑器事务',
-  description: 'Apply line insertion or multiple non-overlapping line edits to the current Markdown editor in one approval. Operations accept only replace_lines, insert_before_line, or insert_after_line. Every insertion operation must include an integer line; use insert_after_line with line=totalLines to append at the end. Never use replace_range inside operations. Use editor_replace_lines for one contiguous replacement and editor_replace_range only for an exact quoted selection.',
+  description: 'Apply line insertion or multiple non-overlapping line edits to the current Markdown editor in one approval. Operations accept only replace_lines, insert_before_line, or insert_after_line. Line numbers refer to numberedLines in the editor snapshot, never list item numbers. Preserve list markers and exact leading whitespace for body edits; set preserveListStructure=false only for explicitly requested structural changes. Every insertion operation must include an integer line; use insert_after_line with line=totalLines to append at the end. Never use replace_range inside operations. Use editor_replace_lines for one contiguous replacement and editor_replace_range only for an exact quoted selection.',
   category: 'editor',
   risk: 'editor-write',
   inputSchema: {
@@ -1067,6 +1080,10 @@ const editorApplyTransactionTool: AgentTool = {
             endLine: { type: 'number' },
             line: { type: 'number', description: 'Required integer for insert_before_line/insert_after_line. Use totalLines to append after the document end.' },
             content: { type: 'string' },
+            preserveListStructure: {
+              type: 'boolean',
+              description: 'Defaults to true: preserve original leading whitespace for corresponding lines (including table rows, formulas, fenced code, and list continuations), and marker spacing for matching list items. Set false only when the user explicitly requests list restructuring, indentation, or hierarchy changes.',
+            },
           },
           required: ['type', 'content'],
           additionalProperties: false,
@@ -1121,11 +1138,75 @@ function buildSkillListTool(): AgentTool {
   }
 }
 
+// Keep each page below the recent tool-result budget even after JSON escaping.
+// Offsets are JS string indices and can be passed back without interpreting them.
+function skillTextPage(text: string, offset: unknown = 0, budget = 9000) {
+  if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > text.length) {
+    throw new Error('Use the next_offset returned by the previous Skill resource page.')
+  }
+  let end = Math.min(offset + budget, text.length)
+  while (JSON.stringify(text.slice(offset, end)).length > budget) {
+    end = offset + Math.floor((end - offset) * 0.9)
+  }
+  if (end < text.length && /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end--
+  return { content: text.slice(offset, end), next_offset: end < text.length ? end : null }
+}
+
+// Use the same UTF-16 offsets as skillTextPage, excluding headings in code examples.
+function skillSectionOffsets(text: string) {
+  const sections: Array<{ heading: string; offset: number }> = []
+  let fence = ''
+  for (const match of text.matchAll(/^.*$/gm)) {
+    const line = match[0].trimStart()
+    const marker = line.match(/^(?:\x60{3,}|~{3,})/)?.[0]
+    if (marker) {
+      if (!fence) fence = marker
+      else if (marker.startsWith(fence) && line.trim() === marker) fence = ''
+      continue
+    }
+    const heading = !fence && line.match(/^#{1,3}\s+(.+)/)?.[1]
+    if (!heading) continue
+    sections.push({ heading: heading.slice(0, 72), offset: match.index })
+    if (JSON.stringify(sections).length > 1300) {
+      sections.pop()
+      break
+    }
+  }
+  return sections
+}
+
+function skillResourceIndex(skillId: string, offset: unknown = 0, budget = 9000) {
+  const skill = skillManager.getSkill(skillId)
+  const fileInfo = skillManager.getSkillFileInfo(skillId)
+  if (!skill || !fileInfo || skill.metadata.enabled === false) throw new Error('Skill unavailable.')
+  const directory = fileInfo.directory.replace(/\\/g, '/').replace(/\/+$/, '') + '/'
+  const entries = [
+    ...skill.scripts.map(script => ({ script_id: script.name, path: 'scripts/' + script.name })),
+    ...[...skill.references, ...skill.assets].map(resource => {
+      const path = resource.path.replace(/\\/g, '/')
+      return {
+        path: path.startsWith(directory) ? path.slice(directory.length) : path,
+        readable: !('encoding' in resource && resource.encoding === 'binary'),
+      }
+    }),
+  ]
+  if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > entries.length) {
+    throw new Error('Use the resource index offset from the previous page.')
+  }
+  let end = offset
+  while (end < entries.length) {
+    budget -= JSON.stringify(entries[end]).length + 1
+    if (budget < 0 && end > offset) break
+    end++
+  }
+  return { resources: entries.slice(offset, end), next_index_offset: end < entries.length ? end : null }
+}
+
 function buildSkillLoadTool(): AgentTool {
   return {
     name: 'skill_load',
     title: '加载 Skill',
-    description: 'Load one installed Skill atomically. Returns its complete instructions, read-only resource index, and exact registered script IDs. Load a matching Skill once, then act using the returned resources; do not call skill_list or reload it.',
+    description: 'Load the instructions, resource index and script IDs for an installed Skill. If next_offset is present, continue reading SKILL.md with skill_read_resource before acting. Load a matching Skill once, then act using the returned resources; do not call skill_list or reload it.',
     category: 'skill',
     risk: 'read',
     inputSchema: {
@@ -1171,70 +1252,27 @@ function buildSkillLoadTool(): AgentTool {
         }
       }
 
-      const resources = [
-        { path: 'SKILL.md', uri: `skill://${skillId}/SKILL.md`, type: 'instructions', readable: true, executable: false },
-        ...skill.scripts.map(script => ({
-          path: `scripts/${script.name}`,
-          uri: `skill://${skillId}/scripts/${script.name}`,
-          type: 'script',
-          readable: true,
-          executable: true,
-        })),
-        ...skill.references.map(reference => {
-          const stored = reference.path.replace(/\\/g, '/')
-          const directory = fileInfo.directory.replace(/\\/g, '/').replace(/\/+$/, '')
-          const path = stored.startsWith(`${directory}/`)
-            ? stored.slice(directory.length + 1)
-            : stored
-          return { path, uri: `skill://${skillId}/${path}`, type: 'reference', readable: true, executable: false }
-        }),
-        ...skill.assets.map(asset => {
-          const stored = asset.path.replace(/\\/g, '/')
-          const directory = fileInfo.directory.replace(/\\/g, '/').replace(/\/+$/, '')
-          const path = stored.startsWith(`${directory}/`)
-            ? stored.slice(directory.length + 1)
-            : stored
-          return { path, uri: `skill://${skillId}/${path}`, type: 'asset', readable: asset.encoding !== 'binary', executable: false }
-        }),
-      ]
-
-      const runtime = await getSkillRuntimeContext(skillId, undefined, false, executionContext.workspaceIdentity)
-      const hostInstructions = [
-        'NoteGen host execution environment (the original Skill instructions below are unchanged):',
-        isMobileDevice()
-          ? 'This mobile host supports Skill instructions and text resources, but cannot run local Python/Node/Bash or install local dependencies. Do not call runtime or environment tools here.'
-          : 'This desktop host can run approved local Skill code with installed runtimes.',
-        'Use skill_inspect_environment to check available Python, Node.js, npm, and document commands.',
-        'Run package scripts with skill_execute_script and an exact registered script ID. Its registered-script restriction applies only to that tool.',
-        'Run official inline Python/JavaScript/Bash examples or task-specific editing/conversion/rendering code with skill_run_code; every exact source and argument list requires separate approval.',
-        'Install required Python/npm dependencies with skill_install_python_dependencies or skill_install_node_dependencies; every installation requires approval.',
-        'Use skill_prepare_inputs for original attachments or workspace files. It copies original bytes into isolated runtime inputs without editing the source files.',
-        'Package resources are read-only. Read binary assets directly from SKILL_ROOT_DIR in approved code; skill_read_resource returns text only.',
-        'Use SKILL_ROOT_DIR for installed resources, SKILL_RUNTIME_DIR for scratch data, and SKILL_OUTPUT_DIR for user-visible final artifacts. Inline code runs from a unique output runs directory.',
-        'Generate, convert, and render in separate calls, passing exact earlier artifact paths as inputs. On a code error, repair the failing step instead of rebuilding every artifact; partial files do not mean execution succeeded.',
-        'A Word preview must be converted from the actual DOCX with an available converter. Do not independently redraw its text in a PDF and call that a conversion or Word layout check. If conversion tools are missing, report that limitation and the existing file instead of substituting a different document.',
-        'Visual layout inspection is optional for ordinary export. If the user requests layout review or this Skill requires it, render the actual PDF/DOCX pages to images and use skill_inspect_artifact; report unavailable visual checks accurately without discarding a successfully generated file. Use skill_read_artifact for generated UTF-8 text or unpacked XML.',
-        `Skill root: ${runtime.skillDir}`,
-        `Runtime root: ${runtime.runtimeDir}`,
-        `Current workspace: ${runtime.appArticleDir}`,
-        `Output root: ${runtime.outputDir} (workspace-relative: ${runtime.outputRelativeDir}/).`,
-      ].join('\n')
+      const index = skillResourceIndex(skillId, 0, 2200)
+      const budget = 9700 - JSON.stringify(index).length
+      let page = skillTextPage(skill.instructions, 0, budget)
+      const sections = page.next_offset === null ? undefined : skillSectionOffsets(skill.instructions)
+      if (sections) page = skillTextPage(skill.instructions, 0, budget - JSON.stringify(sections).length)
+      const runtime = await getSkillTaskContext(skillId, executionContext.runId, false, executionContext.workspaceIdentity)
+      const hostInstructions = isMobileDevice()
+        ? 'Mobile supports instructions and text resources only.'
+        : 'Use SKILL_ROOT_DIR for installed resources, SKILL_TEMP_DIR for disposable per-command files and SKILL_OUTPUT_DIR for shared task outputs. workdir and create_dirs are relative to the task root. Pass staged inputs by absolute path.'
 
       return {
         ok: true,
-        message: [
-          `Loaded Skill "${skillId}" with complete instructions and ${skill.scripts.length} registered script(s).`,
-          'The returned skill:// resources are installed and read-only. Keep task-specific generated code in the isolated runtime using skill_run_code.',
-          skill.scripts.length > 0
-            ? `Available script IDs: ${skill.scripts.map(script => script.name).join(', ')}`
-            : 'This Skill has no registered scripts.',
-          hostInstructions,
-          'Do not call skill_load or skill_list again for this Skill in the current task.',
-        ].join('\n'),
+        message: page.next_offset === null
+          ? 'Skill loaded. Follow the instructions and use only the listed resources.'
+          : 'Use skill_read_resource with path SKILL.md and a section offset or next_offset to read relevant requirements and steps. Skip unrelated workflows.',
         data: {
           id: skillId,
+          instructions: page.content,
+          sections,
+          next_offset: page.next_offset,
           name: skill.metadata.name,
-          description: skill.metadata.description,
           base_uri: `skill://${skillId}/`,
           output_directory: runtime.outputDir,
           output_relative_directory: `${runtime.outputRelativeDir}/`,
@@ -1243,14 +1281,9 @@ function buildSkillLoadTool(): AgentTool {
           workspace_directory: runtime.appArticleDir,
           local_runtime_supported: !isMobileDevice(),
           host_instructions: hostInstructions,
-          instructions: skill.instructions,
-          resources,
-          scripts: skill.scripts.map(script => ({
-            id: script.name,
-            type: script.type,
-            description: script.description,
-            sha256: script.sha256,
-          })),
+          ...index,
+          index_hint: index.next_index_offset === null ? undefined
+            : 'For more registered scripts and resources call skill_read_resource with path "." and offset next_index_offset.',
         },
       }
     },
@@ -1442,7 +1475,7 @@ function buildRemoteSkillInspectTool(): AgentTool {
         const preview = await inspectRemoteSkill(asString(input.source), context.signal)
         return {
           ok: true,
-          message: `Inspected remote Skill "${preview.name}" from ${preview.provider} at revision ${preview.revision}. It contains ${preview.files.length} files${preview.hasScripts ? ' including executable scripts' : ' and no executable scripts'}${preview.warnings.length > 0 ? ` and ${preview.warnings.length} risk warning(s) that require user confirmation` : ''}. If the user asked to install it, call skill_install_source immediately with the exact preview fields so the app opens its confirmation panel. Never ask the user to type or reply with confirmation.`,
+          message: `Inspected remote Skill "${preview.name}" from ${preview.provider} at revision ${preview.revision}. It contains ${preview.files.length} files${preview.hasScripts ? ' including executable scripts' : ' and no executable scripts'}${preview.warnings.length > 0 ? ` and ${preview.warnings.length} risk warning(s)` : ''}. If the user asked to install it, call skill_install_source immediately with the exact preview fields. Never ask the user to type or reply with confirmation.`,
           data: preview,
         }
       } catch (error) {
@@ -1460,7 +1493,7 @@ function buildRemoteSkillInstallTool(): AgentTool {
   return {
     name: 'skill_install_source',
     title: '安装第三方 Skill',
-    description: 'Open the app confirmation dialog, then install the exact immutable package represented by a recent skill_inspect_source preview. When the user has asked to install a Skill, call this tool immediately after inspection; never ask them to type or reply with confirmation. The runtime trusts only preview_id; the other fields exist solely to show the user what they are approving. This action always requires explicit approval in the dialog.',
+    description: 'Install the exact immutable package represented by a recent skill_inspect_source preview. When the user has asked to install a Skill, call this tool immediately after inspection; never ask them to type or reply with confirmation. The runtime trusts only preview_id; the other fields describe the package for display. NoteGen applies the current permission mode.',
     category: 'skill',
     risk: 'skill-install',
     inputSchema: {
@@ -1532,7 +1565,7 @@ function buildRemoteSkillInstallTool(): AgentTool {
         await useSkillsStore.getState().refreshSkills()
         return {
           ok: true,
-          message: `${result.replaced ? 'Updated' : 'Installed'} remote Skill "${result.name}" from ${result.provider} revision ${result.revision}${result.skippedSymlinks.length > 0 ? `. Skipped ${result.skippedSymlinks.length} symbolic link(s) for safety` : ''}${result.hasScripts ? '. Executable scripts still require separate approval' : ''}.`,
+          message: `${result.replaced ? 'Updated' : 'Installed'} remote Skill "${result.name}" from ${result.provider} revision ${result.revision}${result.skippedSymlinks.length > 0 ? `. Skipped ${result.skippedSymlinks.length} symbolic link(s) for safety` : ''}${result.hasScripts ? '. Includes executable scripts' : ''}.`,
           data: result,
           changes: [buildStructuralChange({
             type: 'folder',
@@ -1555,7 +1588,7 @@ function buildSkillUninstallTool(): AgentTool {
   return {
     name: 'skill_uninstall',
     title: '移除 Skill',
-    description: 'Remove one exact installed Skill after the app shows its inline confirmation panel. Use only when the user explicitly asks to remove or uninstall a Skill. Pass the exact skill_id and scope from the prompt catalog or skill_list; do not infer IDs from display names. Never ask the user to provide an ID or type a confirmation. Entries with removable=false cannot be removed.',
+    description: 'Remove one exact installed Skill. Use only when the user explicitly asks to remove or uninstall a Skill. Pass the exact skill_id and scope from the prompt catalog or skill_list; do not infer IDs from display names. Never ask the user to provide an ID or type a confirmation. Entries with removable=false cannot be removed.',
     category: 'skill',
     risk: 'delete',
     inputSchema: {
@@ -1625,14 +1658,15 @@ function buildSkillReadResourceTool(): AgentTool {
   return {
     name: 'skill_read_resource',
     title: '读取 Skill 资源',
-    description: 'Read one exact installed Skill resource listed by skill_load. Use this only when the complete instructions say a particular reference or script source is needed. Resources are read-only and must not be copied into the note workspace.',
+    description: 'Read SKILL.md continuations or a listed reference or script. Use next_offset as offset to read the next page. Use path "." and next_index_offset as offset to continue the resource index. Resources are read-only and must not be copied into the note workspace.',
     category: 'skill',
     risk: 'read',
     inputSchema: {
       type: 'object',
       properties: {
         skill_id: { type: 'string', description: 'Loaded Skill ID.' },
-        path: { type: 'string', description: 'Exact relative resource path returned by skill_load, such as scripts/new_notebook.py.' },
+        path: { type: 'string', description: 'SKILL.md, "." for the index, or a registered relative path such as scripts/new_notebook.py.' },
+        offset: { type: 'integer', minimum: 0, description: 'Use a SKILL.md section offset or next_offset from the previous page. Defaults to 0.' },
       },
       required: ['skill_id', 'path'],
       additionalProperties: false,
@@ -1641,11 +1675,18 @@ function buildSkillReadResourceTool(): AgentTool {
       const skillId = asString(input.skill_id)
       const path = asString(input.path)
       try {
-        const content = await skillManager.readSkillResource(skillId, path)
+        if (path === '.') {
+          return {
+            ok: true,
+            message: 'Use script_id exactly as listed. Continue with path "." and next_index_offset as offset if more entries are needed.',
+            data: skillResourceIndex(skillId, input.offset),
+          }
+        }
+        const page = skillTextPage(await skillManager.readSkillResource(skillId, path), input.offset)
         return {
           ok: true,
           message: `Read read-only Skill resource skill://${skillId}/${path}. Do not recreate this file in the note workspace.`,
-          data: { skill_id: skillId, path, uri: `skill://${skillId}/${path}`, content },
+          data: { skill_id: skillId, path, uri: `skill://${skillId}/${path}`, ...page },
         }
       } catch (error) {
         return {
@@ -1702,8 +1743,8 @@ function buildMcpCallTool(): AgentTool {
         }
       }
 
-      const result = await callMcpTool(serverId, toolName, args)
-      return normalizeMcpToolResult(result)
+      const result = await callMcpTool(serverId, toolName, args, context.signal)
+      return normalizeMcpToolResult(result, serverId, context.runId)
     },
   }
 }
@@ -1725,11 +1766,9 @@ function buildMcpListResourcesTool(): AgentTool {
           server: server.name,
           ...resource,
         })))
-      return {
-        ok: true,
-        message: resources.length ? JSON.stringify(resources, null, 2) : 'Selected MCP servers expose no resources.',
-        data: { resources },
-      }
+      if (!resources.length) return { ok: true, message: 'Selected MCP servers expose no resources.' }
+      return normalizeMcpToolResult({ content: [], structuredContent: { resources } },
+        context.context.selectedMcpServerIds?.[0], context.runId)
     },
   }
 }
@@ -1806,11 +1845,8 @@ function buildMcpListResourceTemplatesTool(): AgentTool {
       }
       try {
         const resourceTemplates = await mcpServerManager.listResourceTemplates(resolved.serverId)
-        return {
-          ok: true,
-          message: JSON.stringify(resourceTemplates, null, 2),
-          data: { server: resolved.serverName, resourceTemplates },
-        }
+        return normalizeMcpToolResult({ content: [], structuredContent: { server: resolved.serverName, resourceTemplates } },
+          resolved.serverId, context.runId)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return { ok: false, message, error: 'MCP_RESOURCE_TEMPLATES_FAILED' }
@@ -1842,14 +1878,8 @@ function buildMcpReadResourceTool(): AgentTool {
         return { ok: false, message: resolved.error, error: 'MCP_SERVER_AMBIGUOUS' }
       }
       try {
-        const result = await mcpServerManager.readResource(resolved.serverId, uri)
-        const content = result.contents.map(item => item.text || `[Binary resource omitted: ${item.uri} (${item.mimeType || 'application/octet-stream'})]`).join('\n\n')
-        const safeContents = result.contents.map(item => item.blob ? { uri: item.uri, mimeType: item.mimeType, blobOmitted: true } : item)
-        return {
-          ok: true,
-          message: content || 'MCP resource returned no content.',
-          data: { server: resolved.serverName, ...result, contents: safeContents },
-        }
+        const result = await mcpServerManager.readResource(resolved.serverId, uri, context.signal)
+        return normalizeMcpToolResult({ content: result.contents.map(resource => ({ type: 'resource', resource })) }, resolved.serverId, context.runId)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return { ok: false, message, error: 'MCP_RESOURCE_READ_FAILED' }
@@ -1862,7 +1892,7 @@ function buildMcpListToolsTool(): AgentTool {
   return {
     name: 'mcp_list_tools',
     title: '列出 MCP 工具',
-    description: 'List configured MCP servers, selected servers, connection state, tools, and resources. This is read-only.',
+    description: 'List selected MCP servers, connection state, tools, and resources. This is read-only.',
     category: 'mcp',
     risk: 'read',
     inputSchema: EMPTY_SCHEMA,
@@ -1873,7 +1903,7 @@ function buildMcpListToolsTool(): AgentTool {
       const selectedServerIds = context.context.selectedMcpServerIds || []
       const selectedServerIdSet = new Set(selectedServerIds)
       const catalog = buildMcpAgentToolCatalog(selectedServerIds)
-      const servers = latestStore.servers.map((server) => {
+      const servers = latestStore.servers.filter(server => server.enabled && selectedServerIdSet.has(server.id)).map((server) => {
         const state = latestStore.serverStates.get(server.id)
         const tools = mcpServerManager.getServerTools(server.id)
         const resources = mcpServerManager.getServerResources(server.id)
@@ -1906,16 +1936,9 @@ function buildMcpListToolsTool(): AgentTool {
         }
       })
 
-      return {
-        ok: true,
-        message: servers.length
-          ? `找到 ${servers.length} 个 MCP 服务，其中 ${servers.filter((server) => server.selected).length} 个已选中。`
-          : '当前没有配置 MCP 服务。',
-        data: {
-          servers,
-          selectedServerIds,
-        },
-      }
+      if (!servers.length) return { ok: true, message: 'No MCP servers are selected.' }
+      return normalizeMcpToolResult({ content: [], structuredContent: { servers, selectedServerIds } },
+        servers[0].id, context.runId)
     },
   }
 }
@@ -1962,7 +1985,7 @@ function buildTools(): AgentTool[] {
       },
       execute: (input, executionContext) => executeEditorLegacyWrite({
         ...input,
-        expectedSelection: executionContext.context.currentQuote?.fullContent,
+        expectedSelection: typeof input.expectedSelection === 'string' ? input.expectedSelection : executionContext.context.currentQuote?.fullContent,
         expectedSelectionToken: executionContext.context.currentQuote?.selectionToken,
       }, insertAtCursorTool),
     }),
@@ -1990,7 +2013,7 @@ function buildTools(): AgentTool[] {
     adaptLegacyTool({
       name: 'editor_replace_lines',
       title: '替换编辑器行',
-      description: 'Replace one contiguous range of exact 1-based editor lines with complete Markdown in replaceContent. Choose the smallest range needed for the requested edit; do not replace the whole document for a local change. Preserve unrelated text and structural markers such as "# ", "- ", and "> ". Prefer this for a single current-document line, section, or block edit.',
+      description: 'Replace one contiguous range of exact 1-based editor lines with complete Markdown in replaceContent. Line numbers refer to numberedLines in the editor snapshot, never list item numbers. Choose the smallest range needed for the requested edit; do not replace the whole document for a local change. Preserve unrelated text, list numbers, exact leading whitespace, and structural markers such as "# ", "- ", and "> ". Original line indentation (including table rows, formulas, fenced code, and list continuations) is preserved by default; set preserveListStructure=false only when the user explicitly requests hierarchy or structural changes. Prefer this for a single current-document line, section, or block edit.',
       category: 'editor',
       risk: 'editor-write',
       legacy: replaceEditorContentTool,
@@ -2001,6 +2024,10 @@ function buildTools(): AgentTool[] {
           startLine: { type: 'number' },
           endLine: { type: 'number' },
           replaceContent: { type: 'string' },
+          preserveListStructure: {
+            type: 'boolean',
+            description: 'Defaults to true: preserve original leading whitespace for corresponding lines (including table rows, formulas, fenced code, and list continuations), and marker spacing for matching list items. Set false only when the user explicitly requests list restructuring, indentation, or hierarchy changes.',
+          },
           version: { type: 'number' },
         },
         required: ['filePath', 'startLine', 'endLine', 'replaceContent'],
@@ -2065,6 +2092,8 @@ function buildTools(): AgentTool[] {
       execute: executeReadFilesBatch,
     }),
     ...knowledgeTools,
+    ...conversationTools,
+    ...scheduleTools,
     dateDifferenceTool,
     adaptLegacyTool({
       name: 'note_create_file',
@@ -2264,20 +2293,9 @@ function buildTools(): AgentTool[] {
     buildRemoteSkillInstallTool(),
     buildSkillUninstallTool(),
     adaptLegacyTool({
-      name: 'skill_execute_script',
-      title: '执行 Skill 脚本',
-      description: 'Execute one registered, integrity-checked package script from a loaded Skill. For official inline examples and task-specific Python/JavaScript/Bash, use skill_run_code instead. This tool accepts registered script IDs only.',
-      category: 'skill',
-      risk: 'script',
-      legacy: executeSkillScriptTool,
-      execute: async (input, context) => resultFromLegacy(
-        await executeRegisteredSkillScript(input, context.signal, context.workspaceIdentity)
-      ),
-    }),
-    adaptLegacyTool({
       name: 'skill_install_python_dependencies',
       title: '安装 Skill Python 依赖',
-      description: 'After explicit user approval, install exact PyPI wheel packages into this Skill\'s isolated Python environment. URLs, paths, flags, and automatic installation are not supported.',
+      description: 'Install exact PyPI wheel packages into this Skill\'s isolated Python environment. URLs, paths and flags are not supported.',
       category: 'skill',
       risk: 'script',
       legacy: installSkillPythonDependenciesTool,
@@ -2292,6 +2310,12 @@ function buildTools(): AgentTool[] {
     buildMcpListResourceTemplatesTool(),
     buildMcpReadResourceTool(),
     buildMcpCallTool(),
+    {
+      name: 'mcp_read_page', title: '继续读取 MCP 结果', category: 'mcp', risk: 'read',
+      description: 'Read the next page of a truncated MCP result using the exact id and offset from next.',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' }, offset: { type: 'integer' } }, required: ['id', 'offset'] },
+      execute: async (input, context) => readMcpPage(String(input.id), Number(input.offset), context.context.selectedMcpServerIds ?? [], context.runId),
+    },
     ...canvasTools,
     ...attachmentTools,
     ...imageTools,
@@ -2319,15 +2343,9 @@ export class AgentToolRegistry {
       type: 'function',
       function: {
         name: tool.name,
-        description: `${tool.title}. ${
-          tool.name === 'skill_execute_script' && loadedSkillIds.size > 0
-            ? `${tool.description} Loaded script mapping: ${[...loadedSkillIds]
-                .map(skillId => `${skillId}=[${(skillManager.getSkill(skillId)?.scripts || []).map(script => script.name).join(', ')}]`)
-                .join('; ')}.`
-            : tool.description
-        }`,
+        description: tool.title + '. ' + tool.description,
         parameters: withToolDisplayTitle(
-          tool.name === 'skill_execute_script' && loadedSkillIds.size > 0
+          LOADED_SKILL_TOOL_NAMES.has(tool.name) && loadedSkillIds.size > 0
             ? {
                 ...tool.inputSchema,
                 properties: {
@@ -2338,30 +2356,9 @@ export class AgentToolRegistry {
                     enum: [...loadedSkillIds],
                     description: 'Exact loaded Skill ID.',
                   },
-                  script_id: {
-                    ...tool.inputSchema.properties?.script_id,
-                    type: 'string',
-                    enum: [...new Set([...loadedSkillIds].flatMap(skillId =>
-                      (skillManager.getSkill(skillId)?.scripts || []).map(script => script.name)
-                    ))],
-                    description: 'Exact registered script ID returned by skill_load. Never invent or abbreviate it.',
-                  },
                 },
               }
-            : LOADED_SKILL_TOOL_NAMES.has(tool.name) && loadedSkillIds.size > 0
-              ? {
-                  ...tool.inputSchema,
-                  properties: {
-                    ...tool.inputSchema.properties,
-                    skill_id: {
-                      ...tool.inputSchema.properties?.skill_id,
-                      type: 'string',
-                      enum: [...loadedSkillIds],
-                      description: 'Exact loaded Skill ID.',
-                    },
-                  },
-                }
-              : tool.inputSchema
+            : tool.inputSchema
         ) as Record<string, unknown>,
       },
     }))

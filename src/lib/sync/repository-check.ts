@@ -4,8 +4,10 @@ import type useSettingStore from '@/stores/setting'
 import { RepoNames, SyncStateEnum, type GithubRepoInfo, type UserInfo } from './github.types'
 import type { GiteeRepoInfo } from './gitee'
 import { GitlabInstanceType, type GitlabProjectInfo, type GitlabUserInfo } from './gitlab.types'
-import { GiteaInstanceType, type GiteaRepositoryInfo, type GiteaUserInfo } from './gitea.types'
+import type { GiteaRepositoryInfo, GiteaUserInfo } from './gitea.types'
+import { getGiteaConnection } from './gitea-connection'
 import { getOptionalSyncRepoName } from './repo-utils'
+import { classifySyncFailure } from './sync-recovery'
 import { SYNC_REPO_PLATFORMS, type SyncRepoPlatform } from './workspace-repos'
 
 export type RepositoryCheckResult = 'success' | 'not-found' | 'missing-token' | 'error'
@@ -15,7 +17,10 @@ export type RepositoryListResult = {
   repositories: string[]
 }
 
+export type AccountFailure = 'rejected' | 'denied' | 'rateLimited' | 'unavailable'
+
 export interface RepositoryCheckSnapshot {
+  accountFailure?: AccountFailure
   result: RepositoryCheckResult
   github?: { userInfo?: UserInfo; repoInfo?: GithubRepoInfo }
   gitee?: { userInfo?: Record<string, unknown>; repoInfo?: GiteeRepoInfo }
@@ -26,6 +31,7 @@ export interface RepositoryCheckSnapshot {
 interface CheckContext {
   platform: SyncRepoPlatform
   token: string
+  revision?: string
   key: string
 }
 
@@ -48,11 +54,10 @@ interface GitProviderTarget {
   context: CheckContext
 }
 
-const TOKEN_KEYS: Record<SyncRepoPlatform, string> = {
+const TOKEN_KEYS: Record<Exclude<SyncRepoPlatform, 'gitea'>, string> = {
   github: 'accessToken',
   gitee: 'giteeAccessToken',
   gitlab: 'gitlabAccessToken',
-  gitea: 'giteaAccessToken',
 }
 
 const repositoryChecks = new Map<string, CheckEntry>()
@@ -74,12 +79,13 @@ function getSettingsProviderTarget(platform: SyncRepoPlatform, settings: ReturnT
     gitea: settings.giteaAccessToken,
   }
   const token = tokens[platform].trim()
-  const instanceType = platform === 'gitlab' ? settings.gitlabInstanceType : platform === 'gitea' ? settings.giteaInstanceType : ''
-  const customUrl = platform === 'gitlab' ? settings.gitlabCustomUrl : platform === 'gitea' ? settings.giteaCustomUrl : ''
+  const instanceType = platform === 'gitlab' ? settings.gitlabInstanceType : ''
+  const customUrl = platform === 'gitlab' ? settings.gitlabCustomUrl : ''
   return {
     workspacePath: settings.workspacePath,
     repo: repos[platform].trim() || (settings.workspacePath ? '' : RepoNames.sync),
-    context: { platform, token, key: JSON.stringify([platform, token, instanceType, customUrl.trim()]) },
+    context: platform === 'gitea' ? giteaContext(token, settings.giteaConnectionRevision)
+      : { platform, token, key: JSON.stringify([platform, token, instanceType, customUrl.trim()]) },
   }
 }
 
@@ -96,12 +102,20 @@ function notifyRepositoryChecks() {
   listeners.forEach(listener => listener())
 }
 
+function giteaContext(token: string, revision: string): CheckContext {
+  return { platform: 'gitea', token, revision, key: JSON.stringify(['gitea', revision]) }
+}
+
 async function getCheckContext(platform: SyncRepoPlatform): Promise<CheckContext> {
+  if (platform === 'gitea') {
+    const { token, revision } = await getGiteaConnection()
+    return giteaContext(token, revision)
+  }
   const store = await Store.load('store.json')
   const [token, instanceType, customUrl] = await Promise.all([
     store.get<string>(TOKEN_KEYS[platform]),
-    platform === 'gitlab' || platform === 'gitea' ? store.get<string>(`${platform}InstanceType`) : undefined,
-    platform === 'gitlab' || platform === 'gitea' ? store.get<string>(`${platform}CustomUrl`) : undefined,
+    platform === 'gitlab' ? store.get<string>(`${platform}InstanceType`) : undefined,
+    platform === 'gitlab' ? store.get<string>(`${platform}CustomUrl`) : undefined,
   ])
   return {
     platform,
@@ -109,7 +123,7 @@ async function getCheckContext(platform: SyncRepoPlatform): Promise<CheckContext
     key: JSON.stringify([
       platform,
       token?.trim() || '',
-      instanceType || (platform === 'gitlab' ? GitlabInstanceType.OFFICIAL : platform === 'gitea' ? GiteaInstanceType.OFFICIAL : ''),
+      instanceType || (platform === 'gitlab' ? GitlabInstanceType.OFFICIAL : ''),
       customUrl?.trim() || '',
     ]),
   }
@@ -128,7 +142,7 @@ async function inspectAccount(context: CheckContext, isActive: () => boolean): P
       case 'github': {
         const { getUserInfo } = await import('./github')
         assertCheckActive(isActive)
-        const response = await getUserInfo(context.token)
+        const response = await getUserInfo(context.token, { accountCheck: true })
         return response
           ? { result: 'success', github: { userInfo: response.data as UserInfo } }
           : { result: 'error' }
@@ -144,19 +158,29 @@ async function inspectAccount(context: CheckContext, isActive: () => boolean): P
       case 'gitlab': {
         const { getUserInfo } = await import('./gitlab')
         assertCheckActive(isActive)
-        return { result: 'success', gitlab: { userInfo: await getUserInfo(context.token) } }
+        return { result: 'success', gitlab: { userInfo: await getUserInfo(context.token, { accountCheck: true }) } }
       }
       case 'gitea': {
         const { getUserInfo } = await import('./gitea')
         assertCheckActive(isActive)
-        return { result: 'success', gitea: { userInfo: await getUserInfo(context.token) } }
+        const userInfo = await getUserInfo(context.revision, { accountCheck: true })
+        await import('@/stores/setting').then(module => module.default.getState().refreshGiteaConnection())
+        if ((await getGiteaConnection()).revision !== context.revision) {
+          throw new RepositoryCheckCancelled('Gitea connection changed')
+        }
+        return { result: 'success', gitea: { userInfo } }
       }
     }
   } catch (error) {
     if (error instanceof RepositoryCheckCancelled) throw error
     assertCheckActive(isActive)
-    console.error(`Failed to check ${context.platform} account:`, error)
-    return { result: 'error' }
+    // Only account requests can reject a token. A repo may be inaccessible to a valid account.
+    if (classifySyncFailure(error) === 'rate-limit') return { result: 'error', accountFailure: 'rateLimited' }
+    const message = error instanceof Error ? error.message : ''
+    const accountFailure = /\bHTTP 401\b/.test(message) ? 'rejected'
+      : /\bHTTP 403\b/.test(message) ? 'denied'
+        : 'unavailable'
+    return { result: 'error', accountFailure }
   }
 }
 
@@ -245,7 +269,7 @@ async function inspectRepository(context: CheckContext, repo: string, force: boo
       case 'gitea': {
         const { checkSyncRepoState } = await import('./gitea')
         assertCheckActive(isActive)
-        const repoInfo = await checkSyncRepoState(repo)
+        const repoInfo = await checkSyncRepoState(repo, context.revision)
         return { ...account, result: repoInfo ? 'success' : 'not-found', gitea: { ...account.gitea, repoInfo: repoInfo || undefined } }
       }
     }
@@ -316,6 +340,18 @@ export async function getCachedRepositoryCheck(platform: SyncRepoPlatform, repo:
   return (await getCachedRepositoryCheckSnapshot(platform, repo))?.result
 }
 
+export function getVerifiedRepository(
+  platform: SyncRepoPlatform,
+  settings: ReturnType<typeof useSettingStore.getState>,
+  repo?: string,
+) {
+  const target = getSettingsProviderTarget(platform, settings)
+  const name = repo ?? target.repo
+  if (!name || !target.context.token) return
+  const snapshot = repositoryChecks.get(getRepositoryKey(target.context, name))?.snapshot
+  if (snapshot?.result === 'success') return snapshot[platform]?.repoInfo
+}
+
 export async function checkRepository(
   platform: SyncRepoPlatform,
   repo: string,
@@ -354,13 +390,18 @@ async function applySnapshot(
       break
     case 'gitea':
       useSyncStore.setState({ giteaUserInfo: snapshot?.gitea?.userInfo, giteaSyncRepoInfo: snapshot?.gitea?.repoInfo, giteaSyncRepoState: state, providerChecks })
-      if (snapshot?.gitea?.userInfo) useSettingStore.setState({ giteaUsername: snapshot.gitea.userInfo.login })
       break
   }
 }
 
+interface ProviderCheckOptions {
+  force?: boolean
+  check?: boolean
+  isActive?: () => boolean
+}
+
 /** Background restores are restricted to the selected platform; force is an explicit settings check. */
-export async function restoreGitSyncProviderStatus(platform: SyncRepoPlatform, options: { force?: boolean; check?: boolean; isActive?: () => boolean } = {}): Promise<void> {
+async function checkGitSyncProvider(platform: SyncRepoPlatform, options: ProviderCheckOptions) {
   if (options.isActive && !options.isActive()) return
   const [{ default: useSettingStore }, { default: useSyncStore }] = await Promise.all([
     import('@/stores/setting'),
@@ -385,11 +426,14 @@ export async function restoreGitSyncProviderStatus(platform: SyncRepoPlatform, o
       ? options.force || options.check
         ? await requestRepositoryCheck(context, repo, options.force, isCurrent)
         : await getCachedRepositoryCheckSnapshot(platform, repo)
-      : await checkAccount(context, false, isCurrent)
+      : await checkAccount(context, options.force, isCurrent)
     if (!isCurrent()) return
     const [currentRepo, currentContext] = await Promise.all([getOptionalSyncRepoName(platform), getCheckContext(platform)])
     if (!isCurrent() || currentRepo !== repo || currentContext.key !== context.key) return
     await applySnapshot(platform, repo ? snapshot : snapshot && { ...snapshot, result: 'not-found' }, target, isCurrent)
+    // A valid account can still need its first repository.
+    if (!isCurrent()) return
+    return { verified: Boolean(snapshot?.[platform]?.userInfo), accountFailure: snapshot?.accountFailure }
   } catch (error) {
     if (error instanceof RepositoryCheckCancelled) return
     if (isCurrent()) await applySnapshot(platform, { result: 'error' }, target, isCurrent)
@@ -397,16 +441,21 @@ export async function restoreGitSyncProviderStatus(platform: SyncRepoPlatform, o
   }
 }
 
-export async function refreshGitSyncProviderStatus(platform: SyncRepoPlatform, options: { isActive?: () => boolean } = {}): Promise<void> {
-  await restoreGitSyncProviderStatus(platform, { ...options, force: true })
+export async function restoreGitSyncProviderStatus(platform: SyncRepoPlatform, options: ProviderCheckOptions = {}) {
+  return (await checkGitSyncProvider(platform, options))?.verified
+}
+
+export function refreshGitSyncProviderStatus(platform: SyncRepoPlatform, options: { isActive?: () => boolean } = {}) {
+  return checkGitSyncProvider(platform, { ...options, force: true })
 }
 
 export async function createRepository(platform: SyncRepoPlatform, repo: string): Promise<RepositoryCreateResult> {
   const context = await getCheckContext(platform)
   if (!context.token) return 'missing-token'
-  const account = await checkAccount(context)
 
   try {
+    const account = await checkAccount(context)
+    if (platform === 'gitea' && account.result !== 'success') return 'create-error'
     let snapshot: RepositoryCheckSnapshot
     switch (platform) {
       case 'github': {
@@ -432,7 +481,7 @@ export async function createRepository(platform: SyncRepoPlatform, repo: string)
       }
       case 'gitea': {
         const { createSyncRepo } = await import('./gitea')
-        const repoInfo = await createSyncRepo(repo, true)
+        const repoInfo = await createSyncRepo(repo, true, context.revision)
         if (!repoInfo) return 'create-error'
         snapshot = { ...account, result: 'success', gitea: { ...account.gitea, repoInfo } }
         break
@@ -451,9 +500,8 @@ export async function createRepository(platform: SyncRepoPlatform, repo: string)
 export async function listRepositories(
   platform: SyncRepoPlatform,
 ): Promise<RepositoryListResult> {
-  const store = await Store.load('store.json')
-  const token = await store.get<string>(TOKEN_KEYS[platform])
-  if (!token?.trim()) return { status: 'missing-token', repositories: [] }
+  const context = await getCheckContext(platform)
+  if (!context.token) return { status: 'missing-token', repositories: [] }
 
   try {
     let repositories: string[] = []
@@ -475,7 +523,8 @@ export async function listRepositories(
       }
       case 'gitea': {
         const { listUserRepositories } = await import('./gitea')
-        repositories = await listUserRepositories()
+        repositories = await listUserRepositories(context.revision)
+        if ((await getCheckContext(platform)).key !== context.key) return { status: 'error', repositories: [] }
         break
       }
     }

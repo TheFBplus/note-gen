@@ -1,4 +1,6 @@
 'use client'
+import { scheduleInitialLoad } from '@/lib/schedule-initial-load'
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -29,13 +31,16 @@ import { useIsMobile } from "@/hooks/use-mobile"
 type CheckedState = boolean | "indeterminate"
 
 export function NoteOutput({chat}: {chat: Chat}) {
-  const { deleteTag, currentTagId } = useTagStore()
+  const { deleteTag, currentTagId, tags } = useTagStore()
+  const current = tags.find(tag => tag.id === currentTagId)
+  const canRemove = current && !current.isLocked && current.id === chat.tagId
+    && !tags.some(tag => tag.name.startsWith(current.name + '/'))
   const { loadFileTree } = useArticleStore()
   const [open, setOpen] = useState(false);
   const [title, setTitle] = useState('')
   const [path, setPath] = useState('/')
   const [folders, setFolders] = useState<string[]>([])
-  const [isRemove, setIsRemove] = useState<CheckedState>(true)
+  const [isRemove, setIsRemove] = useState<CheckedState>(false)
   const t = useTranslations('record.chat')
   const router = useRouter()
   const isMobile = useIsMobile()
@@ -57,12 +62,13 @@ export function NoteOutput({chat}: {chat: Chat}) {
     
     const store = await Store.load('store.json');
     await store.set('activeFilePath', title)
-    if (isRemove) {
-      deleteTag(currentTagId)
+    if (isRemove === true && canRemove) {
+      await deleteTag(currentTagId)
     }
     setOpen(false)
     await loadFileTree()
-    router.push(isMobile ? '/mobile/writing' : '/core/article')
+    if (isMobile) router.replace('/mobile/writing')
+    else router.push('/core/article')
   }
 
   async function readArticleDir() {
@@ -81,10 +87,13 @@ export function NoteOutput({chat}: {chat: Chat}) {
     setFolders(folders)
   }
 
-  useEffect(() => {
-    setIsRemove(chat?.tagId !== 1)
+  if (useInputsChanged([chat], true)) {
+    setIsRemove(false)
     setTitle(extractTitle(chat?.content || '') + '.md')
-    readArticleDir()
+  }
+
+  useEffect(() => {
+    return scheduleInitialLoad(readArticleDir)
   }, [chat])
 
   return (
@@ -123,15 +132,15 @@ export function NoteOutput({chat}: {chat: Chat}) {
             />
             <Input className="border-none" value={title} onChange={(e) => setTitle(e.target.value)} />
           </div>
-          <div className="flex items-center space-x-2 mt-2">
-            <Checkbox disabled={chat?.tagId === 1} id="terms" checked={isRemove} onCheckedChange={value => setIsRemove(value)} />
+          {canRemove && <div className="flex items-center space-x-2 mt-2">
+            <Checkbox id="terms" checked={isRemove} onCheckedChange={value => setIsRemove(value)} />
             <label
               htmlFor="terms"
               className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
             >
               {t('note.deleteTag')}
             </label>
-          </div>
+          </div>}
         </div>
         <ResponsiveDialogFooter>
           <div className="flex flex-col items-stretch gap-2 pt-2 sm:flex-row sm:items-center sm:justify-end">

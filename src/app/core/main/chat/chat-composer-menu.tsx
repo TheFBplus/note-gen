@@ -15,6 +15,7 @@ import {
   ListTree,
   Package,
   Palette,
+  Puzzle,
   Search,
   FilePlus2,
   WandSparkles,
@@ -42,8 +43,9 @@ import { getAllMarks, type Mark } from "@/db/marks"
 import { getAllMarkdownFiles, type MarkdownFile } from "@/lib/files"
 import { cn } from "@/lib/utils"
 import { getDefaultArticleAbsolutePath, getWorkspacePath } from "@/lib/workspace"
-import useCanvasStore from "@/stores/canvas"
+import { getCanvasProject, getCanvasResourceList } from "@/db/canvases"
 import { useSkillsStore } from "@/stores/skills"
+import { currentService, useServices, type PluginService } from "@/lib/plugins/services"
 import type { CanvasProject } from "@/types/canvas"
 import type { SkillMetadata } from "@/lib/skills/types"
 
@@ -60,6 +62,7 @@ interface ChatComposerMenuProps {
   excludedItemKeys: ReadonlySet<string>
   onClose: () => void
   onCommandSelect: (prompt: string) => void
+  onProviderSelect?: (provider: PluginService) => void
   onFileSelect: (file: MarkdownFile) => void
   onFolderSelect: (relativePath: string) => void
   onRecordSelect: (mark: Mark) => void
@@ -104,6 +107,7 @@ export const ChatComposerMenu = forwardRef<
   excludedItemKeys,
   onClose,
   onCommandSelect,
+  onProviderSelect,
   onFileSelect,
   onFolderSelect,
   onRecordSelect,
@@ -111,8 +115,9 @@ export const ChatComposerMenu = forwardRef<
   onSkillSelect,
 }, ref) {
   const t = useTranslations("record.chat.input.composerMenu")
-  const projects = useCanvasStore(state => state.projects)
-  const loadProjects = useCanvasStore(state => state.loadProjects)
+  const tServices = useTranslations("settings.plugins.services")
+  const services = useServices(state => state.items)
+  const [projects, setProjects] = useState<Awaited<ReturnType<typeof getCanvasResourceList>>>([])
   const skillsEnabled = useSkillsStore(state => state.enabled)
   const skills = useSkillsStore(state => state.skills)
   const skillsInitialized = useSkillsStore(state => state.initialized)
@@ -159,7 +164,9 @@ export const ChatComposerMenu = forwardRef<
       if (!active) return
       setRecords(nextRecords.filter(record => record.deleted === 0).slice(0, 200))
     })
-    const canvasTask = projects.length === 0 ? loadProjects() : Promise.resolve()
+    const canvasTask = getCanvasResourceList().then(rows => {
+      if (active) setProjects(rows)
+    })
 
     void Promise.allSettled([fileTask, recordTask, canvasTask]).then(() => {
       if (active) setLoading(false)
@@ -168,7 +175,7 @@ export const ChatComposerMenu = forwardRef<
     return () => {
       active = false
     }
-  }, [loadProjects, mode, projects.length])
+  }, [mode])
 
   useEffect(() => {
     if (mode !== "command" && mode !== "skill") return
@@ -196,6 +203,17 @@ export const ChatComposerMenu = forwardRef<
           icon,
           onSelect: () => onCommandSelect(t(`commands.${key}.prompt`)),
         })),
+        ...(mode === "command" && onProviderSelect ? services : [])
+          .filter(service => service.kind === "context" && currentService(service))
+          .map(provider => ({
+            key: `context:${provider.key}`,
+            group: tServices("references"),
+            label: provider.title,
+            description: provider.description ?? "",
+            searchText: `${tServices("references")} plugin references ${provider.pluginId}`,
+            icon: Puzzle,
+            onSelect: () => onProviderSelect?.(provider),
+          })),
         ...(skillsEnabled ? skills : [])
           .filter(skill => skill.enabled !== false && skill.userInvocable !== false)
           .map(skill => ({
@@ -248,11 +266,14 @@ export const ChatComposerMenu = forwardRef<
         group: t("resources.canvases"),
         label: project.title,
         description: t("resources.canvasSummary", {
-          nodes: project.document.nodes.length,
-          edges: project.document.edges.length,
+          nodes: project.nodes,
+          edges: project.edges,
         }),
         icon: Palette,
-        onSelect: () => onCanvasSelect(project),
+        onSelect: async () => {
+          const canvas = await getCanvasProject(project.id, { includeHistory: false })
+          if (canvas && !canvas.deletedAt) onCanvasSelect(canvas)
+        },
       })),
     ]
   }, [
@@ -261,15 +282,18 @@ export const ChatComposerMenu = forwardRef<
     mode,
     onCanvasSelect,
     onCommandSelect,
+    onProviderSelect,
     onFileSelect,
     onFolderSelect,
     onRecordSelect,
     onSkillSelect,
     projects,
     records,
+    services,
     skills,
     skillsEnabled,
     t,
+    tServices,
   ])
 
   // 工作区引用可能是相对路径，本地附件则是绝对路径，统一后再去重。

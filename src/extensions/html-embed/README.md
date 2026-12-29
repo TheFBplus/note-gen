@@ -112,3 +112,7 @@ v2 已通过类型检查、相关 ESLint、Markdown/后台 lexer 往返、路径
 ### 2026-11-03 扩展独立化
 
 插入命令、两端菜单定义及扩展翻译已独立；上游 suggestion、手机个人面板和语言字典不再保存定制修改。DOM fixture 新增真实 Provider 语言切换、插件覆盖、共享插入命令与手机块级菜单点击回归。Schema、worker、文件读取和导出接入仍须随上游升级检查，独立模块不能保证零冲突。
+
+### 2026-12-29 上游 0.43.0 兼容
+
+基线 f91758b8，Tiptap 3.35.3。保留独立扩展与上游 Wiki 引用、新版手机工具栏和置顶/搜索插入菜单。根布局的扩展 Provider 移到上游 ClientProviders，Markdown worker 协议为 11；主线程、实际组合 schema 与 worker tokenizer 顺序须一致。NodeView 按运行/引用/重载输入变化重置读取状态，继续固定 options、取消过期请求并保留 iframe 状态。完整 DOM/React/worker/导出回归使用仓库外 jsdom 执行；预览来源不可导航按上游规则验收。手机真机和三平台安装更新仍须单独验收。

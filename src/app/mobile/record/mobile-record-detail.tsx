@@ -1,36 +1,33 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import dayjs from 'dayjs'
-import { usePathname, useRouter } from 'next/navigation'
+import { useTabReselect } from '../components/mobile-navigation'
+import { resultIdentity, restoreMobileSearch, useMobileSearch, useSearchBackPreview } from '@/stores/mobile-search'
+
+import { useMobileSplitView } from '@/hooks/use-mobile'
+import { MobileEmptyPane } from '../components/mobile-empty-pane'
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import dynamic from 'next/dynamic'
+import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
-import {
-  Copy,
-  EllipsisVertical,
-  ExternalLink,
-  FileText,
-  Link as LinkIcon,
-  RotateCcw,
-  Trash2,
-} from 'lucide-react'
-import { openUrl } from '@tauri-apps/plugin-opener'
-import { Store } from '@tauri-apps/plugin-store'
+import { previewMedia } from '@/stores/mobile-preview'
+import { appDataDir } from '@tauri-apps/api/path'
+import { platform } from '@tauri-apps/plugin-os'
+import { openPath, openUrl } from '@tauri-apps/plugin-opener'
+import { useMobileEditorInput } from '@/components/mobile-viewport'
+import { mobileHaptic } from '@/lib/mobile-haptics'
+import { useTrashRecords } from '@/app/core/main/mark/use-trash-records'
+import type { MarkdownChangeHandler, MarkdownFlushRef } from '@/app/core/main/editor/markdown/tiptap-editor'
+import { getRecordBodyMarkdown, replaceRecordBodyMarkdown } from '@/app/core/main/mark/mark-list-item-content'
+import { getMarkOpenAction } from '@/app/core/main/mark/mark-open-path'
+import { getRecordTabName, getRecordTabPath } from '@/app/core/main/mark/mark-record-tab'
+import { getRecordImageCaption, isImageRecord } from '@/app/core/main/mark/image-record-status'
+import type { RecordImageView } from '@/app/core/main/mark/record-image-view-switch'
+import { canEditRecordImage, RecordImageWorkspace } from '@/app/core/main/mark/record-image-workspace'
+import { TodoRecordDetails } from '@/app/core/main/mark/todo-record-details'
+import { readRecordAfterPendingWrites, useRecordDetailSave } from '@/app/core/main/mark/use-record-detail-save'
 import { AudioPlayer } from '@/components/audio-player'
-import { LocalImage } from '@/components/local-image'
-import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { Separator } from '@/components/ui/separator'
-import { SwipeBack, type SwipeBackHandle } from '@/components/ui/swipe-back'
 import { MobileBackButton } from '@/components/mobile-back-button'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Textarea } from '@/components/ui/textarea'
-import { MobileActionDrawer } from '@/app/mobile/components/mobile-action-drawer'
-import { MobileRecordTagSelect } from './mobile-record-tag-tree'
-import { MobileRecordStream } from '@/app/mobile/record/mobile-record-stream'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -41,582 +38,614 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
-import { parseTodoMarkContent, type TodoSubtask } from '@/app/core/main/mark/mark-list-item-content'
-import { getRecordTabPath } from '@/app/core/main/mark/mark-record-tab'
-import { getMarkTypeListBadgeClasses } from '@/app/core/main/mark/mark-type-meta'
-import type { Priority } from '@/app/core/main/mark/todo-form'
-import { isLargeMarkdownDocument } from '@/app/core/main/editor/markdown/large-markdown'
-import { delMark, delMarkForever, getMarkById, restoreMark, type Mark } from '@/db/marks'
+import { MobileLoading, MobileState } from '../components/mobile-feedback'
+import { SwipeBack, type SwipeBackHandle } from '@/components/ui/swipe-back'
+import { delMarkForever, restoreMark, type Mark } from '@/db/marks'
 import { toast } from '@/hooks/use-toast'
+import emitter from '@/lib/emitter'
+import { MobileRecordExtraction } from './mobile-record-extraction'
 import { cn, isHttpUrl } from '@/lib/utils'
+import useChatStore from '@/stores/chat'
 import useMarkStore from '@/stores/mark'
 import useTagStore from '@/stores/tag'
-import useChatStore from '@/stores/chat'
-import { RecordTagEditor } from '@/app/core/main/mark/record-tag-editor'
-import { recordTagIds } from '@/lib/record-tags'
+import { MobileRecordContent } from './mobile-record-content'
+import { MobileRecordDetailHeader } from './mobile-record-detail-header'
+import { MobileRecordStream } from './mobile-record-stream'
 
-interface MobileRecordDetailProps {
-  markId: number
+interface MobileRecordWorkspaceProps {
+  markId: number | null
   isActive: boolean
 }
 
-const LargeRecordMarkdownEditor = dynamic(
+type BackGuard = () => boolean | Promise<boolean>
+type RecordAction = 'leaving' | 'recognition' | 'delete' | 'restore'
+
+const RecordMarkdownEditor = dynamic(
   () => import('@/app/core/main/editor/markdown/tiptap-editor').then(module => module.TipTapEditor),
-  {
-    ssr: false,
-    loading: () => <div className="h-full w-full animate-pulse bg-muted/20" />,
-  }
+  { ssr: false, loading: () => <MobileLoading layout="document" /> },
 )
 
-interface MarkDraft {
-  tagId: number
-  desc: string
-  content: string
-  url: string
-  todoTitle: string
-  todoDescription: string
-  todoCompleted: boolean
-  todoPriority: Priority
-  todoSubtasks: TodoSubtask[]
-}
+export function MobileRecordWorkspace({ markId, isActive }: MobileRecordWorkspaceProps) {
+  const split = useMobileSplitView()
+  const listRef = useRef<HTMLDivElement>(null)
+  const pendingSelection = useRef<number | null>(null)
+  const selectOnReturn = useCallback((id: number) => {
+    pendingSelection.current = id
+  }, [])
+  const takePendingSelection = useCallback(() => {
+    const id = pendingSelection.current
+    pendingSelection.current = null
+    return id
+  }, [])
+  const preview = !split && markId !== null
+  const fromSearch = useMobileSearch(state => state.destination?.identity === resultIdentity('record', markId))
+  const router = useRouter()
+  const beforeBackRef = useRef<BackGuard | null>(null)
 
-function createDraft(mark: Mark): MarkDraft {
-  const todo = parseTodoMarkContent(mark)
+  useEffect(() => {
+    if (!isActive || markId !== null) return
+    useMarkStore.getState().clearActiveMark()
+    useChatStore.getState().setMobileActiveContexts({ markId: null })
+  }, [isActive, markId])
 
-  return {
-    tagId: mark.tagId,
-    desc: mark.desc || '',
-    content: mark.content || '',
-    url: mark.url || '',
-    todoTitle: todo.title,
-    todoDescription: todo.description,
-    todoCompleted: todo.completed,
-    todoPriority: todo.priority,
-    todoSubtasks: todo.subtasks,
+  async function openRecord(id: number) {
+    if (!isActive || id === markId) return
+    const guard = beforeBackRef.current
+    if (guard && !await guard()) return
+    router.replace('/mobile/record/detail?id=' + id, { scroll: false })
   }
-}
 
-function getImageSrc(mark: Mark) {
-  if (!mark.url || (mark.type !== 'image' && mark.type !== 'scan')) return ''
-  if (isHttpUrl(mark.url)) return mark.url
-  return `/${mark.type === 'scan' ? 'screenshot' : 'image'}/${mark.url}`
-}
-
-function DetailField({
-  label,
-  htmlFor,
-  children,
-}: {
-  label: string
-  htmlFor: string
-  children: ReactNode
-}) {
   return (
-    <div className="flex flex-col gap-2">
-      <Label htmlFor={htmlFor} className="text-xs text-muted-foreground">
-        {label}
-      </Label>
-      {children}
+    <div id="mobile-record" className={cn('h-full w-full overflow-hidden bg-background',
+      split ? 'mobile-split-view' : 'grid grid-cols-1 grid-rows-1')}>
+      {isActive && (!preview || !fromSearch) ? (
+        <div ref={listRef} className="isolate col-start-1 row-start-1 min-h-0 min-w-0"
+          inert={preview} aria-hidden={preview}>
+          <MobileRecordStream preview={preview} selectedId={split ? markId : null}
+            takePendingSelection={takePendingSelection} onOpenRecord={openRecord} />
+        </div>
+      ) : null}
+      {markId !== null ? (
+        <MobileRecordDetailScreen
+          key={markId}
+          markId={markId}
+          isActive={isActive}
+          split={split}
+          fromSearch={fromSearch}
+          listRef={listRef}
+          selectOnReturn={selectOnReturn}
+          beforeBackRef={beforeBackRef}
+        />
+      ) : split ? <MobileEmptyPane kind="record" /> : null}
     </div>
   )
 }
 
-export function MobileRecordDetail({ markId, isActive }: MobileRecordDetailProps) {
+function MobileRecordDetailScreen({ markId, isActive, split, fromSearch, listRef, beforeBackRef, selectOnReturn }: {
+  markId: number
+  isActive: boolean
+  split: boolean
+  fromSearch: boolean
+  listRef: RefObject<HTMLDivElement | null>
+  selectOnReturn: (id: number) => void
+  beforeBackRef: RefObject<BackGuard | null>
+}) {
   const t = useTranslations()
   const router = useRouter()
-  const pathname = usePathname()
-  const {
-    updateMark,
-    fetchMarkPreviews,
-    fetchTrashMarkPreviews,
-    setActiveMarkId,
-    clearActiveMark,
-  } = useMarkStore()
-  const { tags, fetchTags, getCurrentTag } = useTagStore()
-  const [mark, setMark] = useState<Mark | null>(null)
-  const [draft, setDraft] = useState<MarkDraft | null>(null)
-  const [isLoading, setIsLoading] = useState(true)
-  const [isSaving, setIsSaving] = useState(false)
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
-  const autoSaveTimerRef = useRef<number | null>(null)
+  const fetchTags = useTagStore(state => state.fetchTags)
+  const [mark, setMark] = useState<Mark | null | undefined>(undefined)
+  const [readFailed, setReadFailed] = useState(false)
+  const activeRef = useRef(isActive)
   const swipeBackRef = useRef<SwipeBackHandle>(null)
+  const selecting = useRef(false)
+
+  useLayoutEffect(() => {
+    activeRef.current = isActive
+    if (!isActive) {
+      selecting.current = false
+      swipeBackRef.current?.reset()
+    }
+    return () => { activeRef.current = false }
+  }, [isActive])
 
   useEffect(() => {
-    if (pathname !== '/mobile/record/detail') return
-    setActiveMarkId(markId)
-    const chatState = useChatStore.getState()
-    chatState.setMobileActiveContexts({ markId })
-  }, [markId, pathname, setActiveMarkId])
+    if (!isActive) return
+    useMarkStore.getState().setActiveMarkId(markId)
+    useChatStore.getState().setMobileActiveContexts({ markId })
+  }, [isActive, markId])
+
+  const searchIdentity = resultIdentity('record', markId)
+  const searchPreview = useSearchBackPreview(searchIdentity)
+  const navigateBack = useCallback(() => {
+    if (!activeRef.current) return
+    const records = useMarkStore.getState()
+    if (records.activeMarkId === markId) records.clearActiveMark()
+    const chat = useChatStore.getState()
+    if (chat.mobileActiveContexts.markId === markId) chat.setMobileActiveContexts({ markId: null })
+    if (restoreMobileSearch(searchIdentity, router)) return
+    if (selecting.current) selectOnReturn(markId)
+    router.replace('/mobile/record', { scroll: false })
+  }, [markId, router, searchIdentity, selectOnReturn])
 
   useEffect(() => {
+    if (!isActive || mark !== undefined || readFailed) return
     let cancelled = false
+    void fetchTags().catch(error => console.error('Failed to load record tags:', error))
+    void readRecordAfterPendingWrites(markId).then(saved => {
+      if (cancelled) return
+      setMark(saved ?? null)
+    }).catch(error => {
+      if (cancelled) return
+      console.error('Unable to load record', error)
+      setReadFailed(true)
+    })
+    return () => { cancelled = true }
+  }, [fetchTags, isActive, mark, markId, readFailed])
 
-    const load = async () => {
-      try {
-        const [record] = await Promise.all([getMarkById(markId), fetchTags()])
-        if (!cancelled) {
-          setMark(record || null)
-          if (!record) {
-            clearActiveMark()
-            const mobileContexts = useChatStore.getState().mobileActiveContexts
-            if (mobileContexts.markId === markId) {
-              useChatStore.getState().setMobileActiveContexts({ markId: null })
-            }
-          }
-        }
-      } catch (error) {
-        toast({
-          title: t('common.error'),
-          description: error instanceof Error ? error.message : t('common.error'),
-          variant: 'destructive',
-        })
-      } finally {
-        if (!cancelled) setIsLoading(false)
-      }
-    }
-
-    void load()
-    return () => {
-      cancelled = true
-    }
-  }, [clearActiveMark, fetchTags, markId])
-
-  useEffect(() => {
-    if (mark) setDraft(createDraft(mark))
-  }, [mark?.id])
-
-  const savedDraft = useMemo(() => (mark ? createDraft(mark) : null), [mark])
-  const hasChanges = Boolean(draft && savedDraft && JSON.stringify(draft) !== JSON.stringify(savedDraft))
-  const isReadOnly = mark?.deleted === 1
-  const currentTag = tags.find((tag) => tag.id === draft?.tagId)
-  const currentTags = tags.filter((tag) => mark && recordTagIds(mark).includes(tag.id))
-
-  function navigateBack() {
-    clearActiveMark()
-    useChatStore.getState().setMobileActiveContexts({ markId: null })
-    router.push('/mobile/record')
-    void Store.load('store.json').then(store => store.set('currentPage', '/mobile/record'))
-  }
-
-  const refreshRecords = useCallback(async (deleted: boolean) => {
-    if (deleted) {
-      await fetchTrashMarkPreviews()
-      return
-    }
-
-    await Promise.all([fetchMarkPreviews(), fetchTags()])
-    getCurrentTag()
-  }, [fetchMarkPreviews, fetchTags, fetchTrashMarkPreviews, getCurrentTag])
-
-  const saveDraft = useCallback(async (sourceMark: Mark, nextDraft: MarkDraft) => {
-    if (sourceMark.deleted === 1) return false
-    setIsSaving(true)
-    try {
-      const nextMark: Mark = sourceMark.type === 'todo'
-        ? {
-            ...sourceMark,
-            tagId: nextDraft.tagId,
-            desc: nextDraft.todoTitle.trim(),
-            content: JSON.stringify({
-              title: nextDraft.todoTitle,
-              description: nextDraft.todoDescription,
-              completed: nextDraft.todoCompleted,
-              priority: nextDraft.todoPriority,
-              subtasks: nextDraft.todoSubtasks,
-            }),
-          }
-        : {
-            ...sourceMark,
-            tagId: nextDraft.tagId,
-            desc: sourceMark.type === 'text' ? nextDraft.content : nextDraft.desc,
-            content: nextDraft.content,
-            url: nextDraft.url,
-          }
-
-      await updateMark(nextMark)
-      const saved = await getMarkById(nextMark.id)
-      setMark(saved || nextMark)
-      const mobileContexts = useChatStore.getState().mobileActiveContexts
-      if (mobileContexts.markId === nextMark.id) {
-        useChatStore.getState().setMobileActiveContexts({ markId: nextMark.id })
-      }
-      if (sourceMark.tagId !== nextDraft.tagId) {
-        await refreshRecords(false)
-      }
-      return true
-    } catch (error) {
-      toast({
-        title: t('common.error'),
-        description: error instanceof Error ? error.message : t('common.error'),
-        variant: 'destructive',
-      })
-      return false
-    } finally {
-      setIsSaving(false)
-    }
-  }, [refreshRecords, t, updateMark])
-
-  useEffect(() => {
-    if (!mark || !draft || isReadOnly || !hasChanges) return
-
-    if (autoSaveTimerRef.current) {
-      window.clearTimeout(autoSaveTimerRef.current)
-    }
-    autoSaveTimerRef.current = window.setTimeout(() => {
-      autoSaveTimerRef.current = null
-      void saveDraft(mark, draft)
-    }, 500)
-
-    return () => {
-      if (autoSaveTimerRef.current) {
-        window.clearTimeout(autoSaveTimerRef.current)
-        autoSaveTimerRef.current = null
-      }
-    }
-  }, [draft, hasChanges, isReadOnly, mark, saveDraft])
-
-  async function closeDetail() {
-    if (autoSaveTimerRef.current) {
-      window.clearTimeout(autoSaveTimerRef.current)
-      autoSaveTimerRef.current = null
-    }
-
-    if (mark && draft && hasChanges && !isReadOnly) {
-      const saved = await saveDraft(mark, draft)
-      if (!saved) return
-    }
-
-    navigateBack()
-  }
-
-  async function handleCopyLink() {
-    if (!draft?.url) return
-    await navigator.clipboard.writeText(draft.url)
-    toast({ title: t('record.mark.toolbar.copied') })
-  }
-
-  async function handleOpenLink(url: string) {
-    if (!isHttpUrl(url)) return
-    await openUrl(url)
-  }
-
-  async function handleDelete() {
-    if (!mark) return
-
-    if (mark.deleted === 1) {
-      await delMarkForever(mark.id)
-    } else {
-      await delMark(mark.id)
-    }
-    await refreshRecords(mark.deleted === 1)
-    navigateBack()
-  }
-
-  async function handleRestore() {
-    if (!mark) return
-    await restoreMark(mark.id)
-    await fetchTrashMarkPreviews()
-    navigateBack()
-  }
-
-  if (isLoading || (mark && !draft)) {
-    return (
-      <SwipeBack
-        ref={swipeBackRef}
-        onBack={() => void closeDetail()}
-        backdrop={<MobileRecordStream preview />}
-      >
-        <div className="flex h-full items-center justify-center bg-background text-sm text-muted-foreground">
-          {t('record.mark.loading')}
-        </div>
-      </SwipeBack>
-    )
-  }
-
-  if (!mark || !draft) {
-    return (
-      <SwipeBack
-        ref={swipeBackRef}
-        onBack={() => void closeDetail()}
-        backdrop={<MobileRecordStream preview />}
-      >
-        <div className="flex h-full flex-col bg-background">
-          <header className="mobile-page-header flex shrink-0 items-center border-b px-2">
-            <MobileBackButton
-              label={t('common.back')}
-              onClick={() => swipeBackRef.current?.back()}
-            />
-          </header>
-          <div className="flex flex-1 items-center justify-center px-6 text-sm text-muted-foreground">
-            {t('record.mark.detail.notFound')}
-          </div>
-        </div>
-      </SwipeBack>
-    )
-  }
-
-  const imageSrc = getImageSrc(mark)
-  const typeLabel = t(`record.mark.type.${mark.type}`)
-  const recordEditorPath = getRecordTabPath(mark.id)
-  const isLargeContent = isLargeMarkdownDocument(draft.content)
-  const isLargeTodoDescription = isLargeMarkdownDocument(draft.todoDescription)
+  const onBack = () => swipeBackRef.current?.back()
+  useTabReselect('record', isActive, onBack)
 
   return (
     <SwipeBack
       ref={swipeBackRef}
-      onBack={() => void closeDetail()}
-      enabled={!deleteDialogOpen}
-      backdrop={<MobileRecordStream preview />}
+      backIdentity={String(markId)}
+      beforeBack={async () => {
+        let allowed = false
+        try {
+          allowed = await (beforeBackRef.current?.() ?? true)
+          return allowed
+        } finally {
+          if (!allowed) selecting.current = false
+        }
+      }}
+      onBack={navigateBack}
+      enabled={isActive}
+      inPlace={split || fromSearch}
+      className={split ? 'col-start-2' : 'col-start-1 row-start-1 z-10 bg-transparent'}
+      backdrop={split ? null : searchPreview}
+      backdropRef={listRef}
     >
-      <div id="mobile-record-detail" className="relative flex h-full min-h-0 w-full flex-col bg-background">
-      <header className="mobile-page-header flex shrink-0 items-center gap-2 border-b bg-background px-2">
-        <MobileBackButton
-          label={t('common.back')}
-          onClick={() => swipeBackRef.current?.back()}
+      <div id="mobile-record-detail" className="mobile-detail-surface flex h-full min-h-0 w-full flex-col bg-background">
+        {mark ? (
+          <MobileRecordDetailEditor
+            mark={mark}
+            isActive={isActive}
+            onMarkChange={setMark}
+            onBack={onBack}
+            onSelect={fromSearch ? undefined : () => {
+              selecting.current = true
+              onBack()
+            }}
+            navigateBack={navigateBack}
+            beforeBackRef={beforeBackRef}
+          />
+        ) : (
+          <>
+            <header className="mobile-page-header flex w-full shrink-0 items-center gap-2 border-b bg-background px-2 text-sm">
+              <MobileBackButton label={t('common.back')} className="size-11" onClick={onBack} />
+              <span className="min-w-0 truncate font-medium">{t('record.mark.list.title')}</span>
+            </header>
+            {readFailed ? <MobileState kind="error" title={t('mobileFeedback.record')} onAction={() => setReadFailed(false)} />
+              : mark === undefined ? <MobileLoading layout="document" />
+              : <MobileState kind="records" title={t('record.mark.detail.notFound')} action={t('common.back')} onAction={onBack} />}
+          </>
+        )}
+      </div>
+    </SwipeBack>
+  )
+}
+
+function MobileRecordDetailEditor({
+  mark,
+  isActive,
+  onMarkChange,
+  onBack,
+  onSelect,
+  navigateBack,
+  beforeBackRef,
+}: {
+  mark: Mark
+  isActive: boolean
+  onMarkChange: (mark: Mark | null) => void
+  onBack: () => void
+  onSelect?: () => void
+  navigateBack: () => void
+  beforeBackRef: RefObject<BackGuard | null>
+}) {
+  const t = useTranslations()
+  const tags = useTagStore(state => state.tags)
+  const { draft, save, status, retry, getStatus, replaceBodyIfUnchanged } = useRecordDetailSave(mark, onMarkChange)
+  const [toolsTarget, setToolsTarget] = useState<HTMLDivElement | null>(null)
+  const [imageToolbarTarget, setImageToolbarTarget] = useState<HTMLDivElement | null>(null)
+  const [imageSaveTarget, setImageSaveTarget] = useState<HTMLDivElement | null>(null)
+  const [pendingAction, setPendingAction] = useState<RecordAction | null>(null)
+  const pendingActionRef = useRef<RecordAction | null>(null)
+  const moreButtonRef = useRef<HTMLButtonElement>(null)
+  const [confirmation, setConfirmation] = useState<'delete' | 'discard' | null>(null)
+  const trashRecords = useTrashRecords()
+  const [extraction, setExtraction] = useState<Mark | null>(null)
+  const mainRef = useRef<HTMLElement>(null)
+  const editingBody = useMobileEditorInput(mainRef, isActive)
+  const [markdownDirty, setMarkdownDirty] = useState(false)
+  const [imageView, setImageView] = useState<RecordImageView | null>(null)
+  const markdownDirtyRef = useRef(false)
+  const markdownFlushRef: MarkdownFlushRef = useRef(null)
+  const [editorRevision, setEditorRevision] = useState(0)
+  const activeRef = useRef(isActive)
+  const wasInactive = useRef(false)
+  const discarding = useRef(false)
+  const committedMark = useRef(mark)
+  useLayoutEffect(() => {
+    committedMark.current = mark
+  })
+  const isReadOnly = draft.deleted === 1
+  const body = getRecordBodyMarkdown(draft)
+  const hasBody = Boolean(body.trim())
+  const imageRecord = isImageRecord(draft)
+  const editableImage = canEditRecordImage(draft)
+  const showImageWorkspace = editableImage && imageView !== 'body'
+  const canRecognize = !isReadOnly && !!draft.url && (imageRecord
+    || (draft.type === 'file' && !isHttpUrl(draft.url))
+    || (draft.type === 'recording' && /^recordings\/[^/\\]+$/.test(draft.url)))
+
+  const beginAction = useCallback((action: RecordAction) => {
+    if (pendingActionRef.current || !activeRef.current) return false
+    pendingActionRef.current = action
+    setPendingAction(action)
+    return true
+  }, [])
+
+  const endAction = useCallback(() => {
+    pendingActionRef.current = null
+    setPendingAction(null)
+  }, [])
+
+  function showError(error: unknown) {
+    toast({ title: t('common.error'), description: String(error), variant: 'destructive' })
+  }
+
+  const flushPending = useCallback(async () => {
+    if (markdownFlushRef.current?.() === false || markdownDirtyRef.current) return false
+    return await retry()
+  }, [retry])
+
+  function changeImageView(value: RecordImageView) {
+    if (value === 'image' && imageView === 'body' && markdownFlushRef.current?.() === false) return
+    setImageView(value)
+  }
+
+  useLayoutEffect(() => {
+    const beforeBack = async () => {
+      if (confirmation || !beginAction('leaving')) return false
+      let leaving = false
+      try {
+        const focused = document.activeElement
+        if (focused instanceof HTMLElement && focused.closest('#mobile-record-detail')) focused.blur()
+        leaving = await flushPending() && activeRef.current
+        if (leaving) return true
+        if (getStatus() === 'failed' && activeRef.current) setConfirmation('discard')
+        return false
+      } finally {
+        if (!leaving) endAction()
+      }
+    }
+    beforeBackRef.current = beforeBack
+    return () => {
+      if (beforeBackRef.current === beforeBack) beforeBackRef.current = null
+    }
+  }, [beforeBackRef, beginAction, confirmation, endAction, flushPending, getStatus])
+
+  if (useInputsChanged([isActive]) && !isActive) {
+    setConfirmation(null)
+    setExtraction(null)
+    if (pendingAction === 'leaving') setPendingAction(null)
+  }
+
+  useLayoutEffect(() => {
+    activeRef.current = isActive
+    if (!isActive) {
+      wasInactive.current = true
+      if (pendingActionRef.current === 'leaving') pendingActionRef.current = null
+      if (!discarding.current) void flushPending()
+    }
+    return () => { activeRef.current = false }
+  }, [endAction, flushPending, isActive])
+
+  const refreshRecord = useCallback(async () => {
+    if (!activeRef.current || pendingActionRef.current || markdownDirtyRef.current || getStatus() !== 'idle') return
+    const before = committedMark.current
+    try {
+      const saved = await readRecordAfterPendingWrites(before.id)
+      if (!activeRef.current || pendingActionRef.current || markdownDirtyRef.current
+        || getStatus() !== 'idle' || committedMark.current !== before) return
+      if (saved && (saved.deleted !== before.deleted || getRecordBodyMarkdown(saved) !== getRecordBodyMarkdown(before))) {
+        setEditorRevision(revision => revision + 1)
+      }
+      onMarkChange(saved ?? null)
+    } catch (error) {
+      console.error('Failed to refresh the record:', error)
+    }
+  }, [getStatus, onMarkChange])
+
+  useEffect(() => {
+    if (!isActive) return
+    if (wasInactive.current) {
+      wasInactive.current = false
+      void refreshRecord()
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') void flushPending()
+      else void refreshRecord()
+    }
+    const onRecordsChanged = () => { void refreshRecord() }
+    const onTranscript = (id: number) => {
+      if (id === committedMark.current.id) void refreshRecord()
+    }
+    emitter.on('record-transcribed', onTranscript)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    emitter.on('plugin-records-changed', onRecordsChanged)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      emitter.off('record-transcribed', onTranscript)
+      emitter.off('plugin-records-changed', onRecordsChanged)
+    }
+  }, [flushPending, isActive, refreshRecord])
+
+  const onMarkdownChange: MarkdownChangeHandler = (value) => {
+    markdownDirtyRef.current = false
+    setMarkdownDirty(false)
+    if (!isReadOnly) void save(latest => replaceRecordBodyMarkdown(latest, value), { debounce: true })
+  }
+
+  function updateDescription(saved: Mark) {
+    onMarkChange({ ...committedMark.current, desc: saved.desc })
+  }
+
+  function updateImage(saved: Mark) {
+    onMarkChange({ ...committedMark.current, url: saved.url })
+  }
+
+  function updateTags(saved: Mark) {
+    onMarkChange({
+      ...committedMark.current,
+      tagId: saved.tagId,
+      tagIds: saved.tagIds,
+      tagUpdatedAt: saved.tagUpdatedAt,
+    })
+  }
+
+  async function changeTrash(action: 'delete' | 'restore') {
+    if (!beginAction(action)) return
+    try {
+      if (!await flushPending()) return
+      if (action === 'restore') await restoreMark(mark.id)
+      else if (isReadOnly) await delMarkForever(mark.id)
+      else if (!await trashRecords([mark.id])) return
+
+      const records = useMarkStore.getState()
+      const tagStore = useTagStore.getState()
+      void Promise.all([
+        records.trashState ? records.fetchTrashMarkPreviews() : records.fetchMarkPreviews(true),
+        tagStore.fetchTags(),
+      ]).then(tagStore.getCurrentTag).catch(showError)
+      navigateBack()
+    } catch (error) {
+      showError(error)
+    } finally {
+      endAction()
+    }
+  }
+
+  async function copySource() {
+    if (!draft.url) return
+    try {
+      await navigator.clipboard.writeText(draft.url)
+      toast({ title: t('record.mark.toolbar.copied'), mobile: true })
+    } catch (error) {
+      showError(error)
+    }
+  }
+
+  async function openSource() {
+    const url = draft.url?.trim()
+    if (!url) return
+    try {
+      if (isHttpUrl(url)) {
+        await openUrl(url)
+        return
+      }
+      const filePlatform = draft.type === 'file' ? platform() : undefined
+      if (filePlatform === 'android' || filePlatform === 'ios') {
+        previewMedia([{ path: url, name: url.startsWith('content://') ? draft.desc || undefined : undefined }])
+      } else {
+        const action = getMarkOpenAction(draft, await appDataDir(), 'file')
+        if (action?.path) await openPath(action.path)
+      }
+    } catch (error) {
+      showError(error)
+    }
+  }
+
+  async function finishEditing() {
+    const field = document.activeElement
+    if (field instanceof HTMLElement && mainRef.current?.contains(field)) field.blur()
+    if (await flushPending()) mobileHaptic('selection')
+  }
+
+  async function applyExtraction(text: string) {
+    if (!extraction || !beginAction('recognition')) return
+    try {
+      if (!await flushPending()) return
+      const original = getRecordBodyMarkdown(extraction)
+      if (await replaceBodyIfUnchanged(original, text, () => activeRef.current, extraction.url)) {
+        setEditorRevision(revision => revision + 1)
+        if (editableImage) setImageView('body')
+        setExtraction(null)
+        mobileHaptic('success')
+      } else {
+        toast({ title: t('record.mark.detail.recognitionChanged'), variant: 'destructive' })
+      }
+    } catch (error) {
+      showError(error)
+    } finally {
+      endAction()
+    }
+  }
+
+  const busy = pendingAction !== null
+  const audioPath = draft.type === 'recording' ? (draft.url?.trim() ?? '') : ''
+  const bodyPlaceholder = isReadOnly ? t('record.mark.detail.emptyContent')
+    : draft.type === 'todo' ? t('record.mark.detail.todoNotesPlaceholder')
+    : imageRecord ? t('record.capture.screenshotOcrContent')
+    : t('record.mark.content')
+  const hasUrl = Boolean(draft.url?.trim())
+  const imageCaption = imageRecord && hasUrl ? getRecordImageCaption(draft, {
+    pending: t('record.capture.screenshotRecognitionPending'),
+    failed: t('record.capture.screenshotRecognitionFailed'),
+    noText: t('record.capture.screenshotNoText'),
+    savedOnly: t('record.capture.screenshotSavedOnly'),
+  }) : ''
+  const hasContentHeader = (draft.type === 'link' && (!isReadOnly || hasUrl))
+    || (hasUrl && imageRecord && !editableImage)
+  const contentHeader = draft.type === 'todo' ? (
+    <TodoRecordDetails mark={draft} save={save} disabled={busy} />
+  ) : hasContentHeader ? (
+    <MobileRecordContent
+      mark={draft}
+      imageCaption={imageCaption}
+      isActive={isActive}
+      busy={busy}
+      save={save}
+    />
+  ) : undefined
+
+  return (
+    <>
+      {isActive ? (
+        <MobileRecordDetailHeader
+          moreButtonRef={moreButtonRef}
+          mark={draft}
+          tags={tags}
+          saving={markdownDirty || status === 'pending' || status === 'saving' || pendingAction === 'leaving'}
+          saveFailed={status === 'failed'}
+          busy={busy}
+          onFinishEditing={editingBody ? () => void finishEditing() : undefined}
+          onBack={onBack}
+          onSelect={onSelect}
+          onRetrySave={() => void flushPending()}
+          onDelete={() => setConfirmation('delete')}
+          onRestore={() => void changeTrash('restore')}
+          onCopySource={() => void copySource()}
+          onOpenSource={() => void openSource()}
+          onRecognize={canRecognize ? () => setExtraction(draft) : undefined}
+          recognizeAgain={hasBody}
+          showImageToolbar={showImageWorkspace}
+          imageView={imageView ?? 'image'}
+          onImageViewChange={editableImage ? changeImageView : undefined}
+          onDescriptionSaved={updateDescription}
+          onTagsSaved={updateTags}
+          toolsRef={setToolsTarget}
+          imageToolsRef={setImageToolbarTarget}
+          imageSaveRef={setImageSaveTarget}
         />
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <Badge variant="outline" className={cn('shrink-0', getMarkTypeListBadgeClasses(mark.type))}>
-            {typeLabel}
-          </Badge>
-          {isSaving || hasChanges ? <span className="truncate text-xs text-muted-foreground">{t('common.saving')}</span> : null}
-        </div>
-        <MobileActionDrawer
-          title={t('record.mark.detail.moreActions')}
-          trigger={
-            <Button variant="ghost" size="icon" aria-label={t('record.mark.detail.moreActions')}>
-              <EllipsisVertical />
-            </Button>
-          }
-          items={[
-            ...(mark.url ? [{
-              key: 'copy-link',
-              label: t('record.mark.toolbar.copyLink'),
-              icon: <Copy />,
-              onSelect: handleCopyLink,
-            }] : []),
-            ...(isHttpUrl(draft.url) ? [{
-              key: 'open-link',
-              label: t('common.open'),
-              icon: <ExternalLink />,
-              onSelect: () => handleOpenLink(draft.url),
-            }] : []),
-            ...(isReadOnly ? [{
-              key: 'restore',
-              label: t('record.mark.toolbar.restore'),
-              icon: <RotateCcw />,
-              onSelect: handleRestore,
-            }] : []),
-            {
-              key: 'delete',
-              label: isReadOnly ? t('record.mark.toolbar.deleteForever') : t('record.mark.toolbar.delete'),
-              icon: <Trash2 />,
-              onSelect: () => setDeleteDialogOpen(true),
-              destructive: true,
-              separatorBefore: true,
-            },
-          ]}
-        />
-      </header>
-
-      <main className="min-h-0 flex-1 overflow-y-auto overscroll-contain" data-allow-text-selection>
-        <div className="mx-auto flex w-full max-w-2xl flex-col gap-5 px-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-4">
-          <div className="flex min-w-0 items-center gap-3 text-xs text-muted-foreground">
-            <span className="shrink-0">{dayjs(mark.createdAt).format('YYYY-MM-DD HH:mm')}</span>
-            <span aria-hidden="true">·</span>
-            <span className="truncate">{currentTags.map((tag) => tag.name).join(' · ') || currentTag?.name || t('record.mark.detail.tag')}</span>
+      ) : null}
+      <main ref={mainRef} className="flex min-h-0 min-w-0 flex-1 flex-col" data-record-audio-player={audioPath ? '' : undefined}>
+        {editableImage ? (
+          <div className={cn('min-h-0 min-w-0 flex-1', !showImageWorkspace && 'hidden')}>
+            <RecordImageWorkspace
+              mark={draft}
+              caption={imageCaption}
+              isActive={isActive && showImageWorkspace}
+              toolbarTarget={showImageWorkspace ? imageToolbarTarget : null}
+              saveTarget={showImageWorkspace ? imageSaveTarget : null}
+              onSaved={updateImage}
+            />
           </div>
-
-          {imageSrc ? (
-            <div className="overflow-hidden rounded-md border bg-muted/20">
-              <LocalImage src={imageSrc} alt={draft.desc || typeLabel} className="h-auto max-h-[42vh] min-h-48 w-full object-contain" />
-            </div>
-          ) : null}
-
-          {mark.type === 'recording' && mark.url ? (
-            <div className="rounded-md border bg-muted/20 p-3">
-              <AudioPlayer audioPath={mark.url} />
-            </div>
-          ) : null}
-
-          {mark.type === 'file' && mark.url ? (
-            <div className="flex min-w-0 items-center gap-3 rounded-md border bg-muted/20 p-3">
-              <FileText className="shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1 truncate text-sm">{mark.url}</span>
-            </div>
-          ) : null}
-
-          {mark.type === 'link' && draft.url ? (
-            <button
-              type="button"
-              className="flex min-w-0 items-center gap-3 rounded-md border bg-muted/20 p-3 text-left"
-              onClick={() => void handleOpenLink(draft.url)}
-              disabled={!isHttpUrl(draft.url)}
-            >
-              <LinkIcon className="shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1 truncate text-sm">{draft.url}</span>
-              {isHttpUrl(draft.url) ? <ExternalLink className="shrink-0 text-muted-foreground" /> : null}
-            </button>
-          ) : null}
-
-          <Separator />
-
-          <div className="flex flex-col gap-5">
-            <DetailField label={t('record.mark.detail.tag')} htmlFor="record-tag">
-              <MobileRecordTagSelect
-                id="record-tag"
-                title={t('record.mark.detail.tag')}
-                value={draft.tagId}
-                onValueChange={(value) => setDraft(current => current ? { ...current, tagId: value } : current)}
-                onTagsChanged={fetchTags}
-                disabled={isReadOnly}
-                tags={tags}
-              />
-            </DetailField>
-
-            <RecordTagEditor mark={mark} onSaved={saved => setMark(current => current ? { ...current, tagIds: saved.tagIds, tagUpdatedAt: saved.tagUpdatedAt } : current)} />
-
-            {mark.type === 'todo' ? (
-              <>
-                <DetailField label={t('record.mark.todo.title')} htmlFor="todo-title">
-                  <Input
-                    id="todo-title"
-                    value={draft.todoTitle}
-                    onChange={(event) => setDraft({ ...draft, todoTitle: event.target.value })}
-                    placeholder={t('record.mark.todo.titlePlaceholder')}
-                    disabled={isReadOnly}
-                    className="h-11"
-                  />
-                </DetailField>
-                <label className="flex min-h-11 items-center gap-3 rounded-md border px-3 text-sm">
-                  <Checkbox
-                    checked={draft.todoCompleted}
-                    onCheckedChange={(checked) => setDraft({ ...draft, todoCompleted: checked === true })}
-                    disabled={isReadOnly}
-                  />
-                  {draft.todoCompleted ? t('record.mark.todo.completed') : t('record.mark.todo.uncompleted')}
-                </label>
-                <DetailField label={t('record.mark.todo.priority')} htmlFor="todo-priority">
-                  <Tabs
-                    value={draft.todoPriority}
-                    onValueChange={(value) => setDraft({ ...draft, todoPriority: value as Priority })}
-                  >
-                    <TabsList id="todo-priority" className="grid h-11 w-full grid-cols-3">
-                      <TabsTrigger value="low" disabled={isReadOnly}>{t('record.mark.todo.priorityLow')}</TabsTrigger>
-                      <TabsTrigger value="medium" disabled={isReadOnly}>{t('record.mark.todo.priorityMedium')}</TabsTrigger>
-                      <TabsTrigger value="high" disabled={isReadOnly}>{t('record.mark.todo.priorityHigh')}</TabsTrigger>
-                    </TabsList>
-                  </Tabs>
-                </DetailField>
-                <DetailField label={t('record.mark.todo.description')} htmlFor="todo-description">
-                  {isLargeTodoDescription ? (
-                    <div id="todo-description" className="h-[60vh] min-h-80 overflow-hidden rounded-md border bg-background">
-                      <LargeRecordMarkdownEditor
-                        initialContent={draft.todoDescription}
-                        onChange={(value) => setDraft(current => current ? { ...current, todoDescription: value } : current)}
-                        activeFilePath={recordEditorPath}
-                        placeholder={t('record.mark.todo.descriptionPlaceholder')}
-                        editable={!isReadOnly}
-                        showFooterBar={false}
-                        mobileMode
-                        enableLargeDocumentMode
-                        isActive={isActive}
-                        exposeToPluginHost={false}
-                      />
-                    </div>
-                  ) : (
-                    <Textarea
-                      id="todo-description"
-                      value={draft.todoDescription}
-                      onChange={(event) => setDraft({ ...draft, todoDescription: event.target.value })}
-                      placeholder={t('record.mark.todo.descriptionPlaceholder')}
-                      disabled={isReadOnly}
-                      rows={5}
-                      maxRows={10}
-                      className="min-h-36 resize-none"
-                    />
-                  )}
-                </DetailField>
-              </>
-            ) : (
-              <>
-                {mark.type !== 'text' ? (
-                  <DetailField label={t('record.mark.desc')} htmlFor="record-description">
-                    <Input
-                      id="record-description"
-                      value={draft.desc}
-                      onChange={(event) => setDraft({ ...draft, desc: event.target.value })}
-                      disabled={isReadOnly}
-                      className="h-11"
-                    />
-                  </DetailField>
-                ) : null}
-                <DetailField label={t('record.mark.content')} htmlFor="record-content">
-                  {isLargeContent ? (
-                    <div id="record-content" className="h-[65vh] min-h-96 overflow-hidden rounded-md border bg-background">
-                      <LargeRecordMarkdownEditor
-                        initialContent={draft.content}
-                        onChange={(value) => setDraft(current => current ? { ...current, content: value } : current)}
-                        activeFilePath={recordEditorPath}
-                        editable={!isReadOnly}
-                        showFooterBar={false}
-                        mobileMode
-                        enableLargeDocumentMode
-                        isActive={isActive}
-                        exposeToPluginHost={false}
-                      />
-                    </div>
-                  ) : (
-                    <Textarea
-                      id="record-content"
-                      value={draft.content}
-                      onChange={(event) => setDraft({ ...draft, content: event.target.value })}
-                      disabled={isReadOnly}
-                      maxRows={30}
-                      className={cn('resize-none leading-7', mark.type === 'text' ? 'min-h-[48vh]' : 'min-h-56')}
-                    />
-                  )}
-                </DetailField>
-                {mark.type === 'link' ? (
-                  <DetailField label="URL" htmlFor="record-url">
-                    <Input
-                      id="record-url"
-                      inputMode="url"
-                      value={draft.url}
-                      onChange={(event) => setDraft({ ...draft, url: event.target.value })}
-                      disabled={isReadOnly}
-                      className="h-11"
-                    />
-                  </DetailField>
-                ) : null}
-              </>
-            )}
+        ) : null}
+        {!editableImage || imageView !== null ? (
+          <div
+            className={cn('min-h-0 min-w-0 flex-1 px-2.5 [&_.tiptap-editor-content-header:empty]:hidden', showImageWorkspace && 'hidden')}
+            data-allow-text-selection
+          >
+            <RecordMarkdownEditor
+              key={editorRevision}
+              initialContent={body}
+              activeFilePath={getRecordTabPath(draft.id)}
+              contentHeader={contentHeader}
+              placeholder={bodyPlaceholder}
+              onChange={onMarkdownChange}
+              onContentDirty={() => {
+                markdownDirtyRef.current = true
+                setMarkdownDirty(true)
+              }}
+              markdownFlushRef={markdownFlushRef}
+              editable={!isReadOnly && !busy}
+              readOnly={isReadOnly || busy}
+              showFooterBar={false}
+              mobileMode
+              enableLargeDocumentMode
+              applyLayoutPreferences
+              isActive={isActive && !showImageWorkspace}
+              exposeToPluginHost={false}
+              recordExportName={getRecordTabName(draft, t(`record.mark.type.${draft.type}`))}
+              recordToolsTarget={showImageWorkspace ? null : toolsTarget}
+            />
           </div>
-        </div>
+        ) : null}
       </main>
-
-      <AlertDialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
-        <AlertDialogContent className="w-[calc(100%-2rem)] rounded-lg">
+      {audioPath ? (
+        <footer
+          data-swipe-back-ignore
+          className="shrink-0 border-t bg-background px-3 pb-[var(--mobile-safe-bottom)]"
+        >
+          <AudioPlayer
+            audioPath={audioPath}
+            variant="detail"
+            className="min-h-11 [.mobile-keyboard-compact_&]:py-0"
+          />
+        </footer>
+      ) : null}
+      {isActive && extraction && (
+        <MobileRecordExtraction
+          mark={extraction}
+          saving={pendingAction === 'recognition'}
+          onApply={applyExtraction}
+          onClose={() => setExtraction(null)}
+        />
+      )}
+      <AlertDialog open={confirmation !== null} onOpenChange={open => { if (!open) setConfirmation(null) }}>
+        <AlertDialogContent onCloseAutoFocus={event => {
+          if (!activeRef.current || !moreButtonRef.current || discarding.current) return
+          event.preventDefault()
+          moreButtonRef.current.focus({ preventScroll: true })
+        }}>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {isReadOnly ? t('record.mark.toolbar.deleteForever') : t('record.mark.toolbar.delete')}
+              {t(confirmation === 'discard' ? 'record.mark.detail.discardTitle'
+                : isReadOnly ? 'record.mark.toolbar.deleteForever' : 'record.mark.toolbar.delete')}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              {isReadOnly ? t('record.trash.syncWarning') : t('record.mark.toolbar.deleteConfirm')}
+              {t(confirmation === 'discard' ? 'record.mark.detail.discardDescription'
+                : isReadOnly ? 'record.trash.syncWarning' : 'record.mark.toolbar.deleteConfirm')}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogCancel className="min-h-11">{t('common.cancel')}</AlertDialogCancel>
             <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => void handleDelete()}
+              variant="destructive" className="min-h-11"
+              onClick={() => {
+                if (confirmation === 'discard') {
+                  discarding.current = true
+                  navigateBack()
+                } else void changeTrash('delete')
+              }}
             >
-              {t('common.confirm')}
+              {t(confirmation === 'discard' ? 'record.mark.detail.discard'
+                : isReadOnly ? 'record.mark.toolbar.deleteForever' : 'record.mark.toolbar.delete')}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-
-      </div>
-    </SwipeBack>
+    </>
   )
 }

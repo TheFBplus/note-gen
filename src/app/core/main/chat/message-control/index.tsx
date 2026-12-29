@@ -13,10 +13,10 @@ import { useTranslations } from 'next-intl';
 import { useIsMobile } from '@/hooks/use-mobile'
 import { cn } from '@/lib/utils'
 
-export default function MessageControl({chat, children}: {chat: Chat, children: React.ReactNode}) {
-  const { deleteChat, chats } = useChatStore()
+export default function MessageControl({ chat, children, archived }: { chat: Chat, children: React.ReactNode, archived: boolean }) {
+  const deleteChat = useChatStore(state => state.deleteChat)
   const isMobile = useIsMobile()
-  const alwaysVisible = chat.role !== 'system' || chats.at(-1)?.id === chat.id
+  const alwaysVisible = useChatStore(state => chat.role !== 'system' || state.chats.at(-1)?.id === chat.id)
   const [translatedContent, setTranslatedContent] = useState<string>('')
   const t = useTranslations('common')
   
@@ -37,7 +37,7 @@ export default function MessageControl({chat, children}: {chat: Chat, children: 
 
   return (
     <>
-      <div className={cn('mt-2 flex min-h-6 flex-wrap items-center justify-between gap-1 transition-opacity motion-reduce:transition-none',
+      <div data-message-actions="assistant" className={cn('mt-2 flex min-h-6 flex-wrap items-center justify-between gap-1 transition-opacity motion-reduce:transition-none',
         !alwaysVisible && 'pointer-events-none opacity-0 group-data-[actions-visible=true]/assistant-message:pointer-events-auto group-data-[actions-visible=true]/assistant-message:opacity-100',
         !alwaysVisible && !isMobile && 'group-hover/assistant-message:pointer-events-auto group-hover/assistant-message:opacity-100 group-focus-within/assistant-message:pointer-events-auto group-focus-within/assistant-message:opacity-100')}>
 
@@ -65,7 +65,7 @@ export default function MessageControl({chat, children}: {chat: Chat, children: 
             translatedContent={translatedContent}
           />
 
-          <TooltipButton icon={<XIcon />} tooltipText={t('delete')} variant="ghost" size="icon-xs" buttonClassName="[&_svg:not([class*='size-'])]:size-3.5" onClick={deleteHandler}/>
+          {!archived && <TooltipButton icon={<XIcon />} tooltipText={t('delete')} variant="ghost" size="icon-xs" buttonClassName="[&_svg:not([class*='size-'])]:size-3.5" onClick={deleteHandler} />}
         </div>
       </div>
 

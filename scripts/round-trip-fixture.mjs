@@ -230,3 +230,5 @@ console.log(`fixed:    ${fixedLost}/${Object.keys(fixtures).length} lost, ${fixe
 if (fixedLost === 0 && fixedNonIdempotent === 0 && fixedChangedNormalFiles === 0) {
   console.log('RESULT: fixed handlers are lossless, idempotent, and byte-compatible with upstream on normal files.')
 }
+
+if (fixedLost || fixedNonIdempotent || fixedChangedNormalFiles) process.exitCode = 1

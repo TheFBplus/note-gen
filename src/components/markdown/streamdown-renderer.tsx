@@ -23,8 +23,10 @@ import { ArtifactLink, ArtifactLinksContext, EMPTY_ARTIFACT_LINKS, artifactLinkI
 import { remarkArtifacts } from './remark-artifacts'
 import { remarkHtmlEmbedFiles } from '@/extensions/html-embed/remark'
 import { remarkSourceLinks, sourceLinkIndex } from './remark-source-links'
-import { useChatResponseContext } from '@/components/chat-ui/response-context'
-import { ResponseSourceLink } from '@/components/chat-ui/response-controls'
+import { conversationLinkIndex, remarkConversationLinks } from './remark-conversation-links'
+import { noteLinkIndex, remarkNoteLinks, UNAVAILABLE_NOTE_LINK } from './remark-note-links'
+import { CreatedConversationLinksContext, useChatResponseContext } from '@/components/chat-ui/response-context'
+import { ResponseInlineNoteLink, ResponseSourceLink } from '@/components/chat-ui/response-controls'
 import 'katex/dist/katex.min.css'
 import 'streamdown/styles.css'
 import './streamdown-renderer.css'
@@ -39,6 +41,7 @@ interface StreamdownRendererProps {
   artifacts?: AgentArtifactPaths
   /** Export images stay inert until the caller resolves their sources. */
   deferImages?: boolean
+  preparePdfLink?: (href: string) => string
   exportCodeHighlighter?: CodeHighlighterPlugin
 }
 
@@ -69,15 +72,37 @@ const MarkdownInteractionContext = createContext(true)
 
 function StreamdownLink({ children, node, ...props }: ComponentProps<'a'> & { node?: unknown }) {
   const interactive = useContext(MarkdownInteractionContext)
-  const { sources } = useChatResponseContext()
+  const conversations = useContext(CreatedConversationLinksContext)
+  const { sources, workspaceNotes } = useChatResponseContext()
   void node
   if (!interactive) return <span>{children}</span>
+  const conversationIndex = conversationLinkIndex(props.href)
+  if (conversationIndex !== null) {
+    if (!conversations?.titles[conversationIndex]) return <span>{children}</span>
+    return (
+      <button
+        type="button"
+        className="inline cursor-pointer text-left font-medium text-info-foreground underline underline-offset-4 hover:decoration-2 focus-visible:outline-ring disabled:cursor-default"
+        disabled={conversations.disabled}
+        onClick={event => {
+          event.stopPropagation()
+          conversations.open(conversationIndex)
+        }}
+      >{children}</button>
+    )
+  }
   const index = artifactLinkIndex(props.href)
   if (index !== null) return <ArtifactLink index={index} href={props.href!}>{children}</ArtifactLink>
   const sourceIndex = sourceLinkIndex(props.href)
   if (sourceIndex !== null) {
     const source = sources[sourceIndex]
     return source ? <ResponseSourceLink sourceKey={source.sourceKey} href={props.href!}>{children}</ResponseSourceLink> : <span>{children}</span>
+  }
+  if (props.href === UNAVAILABLE_NOTE_LINK) return <span>{children}</span>
+  const noteIndex = noteLinkIndex(props.href)
+  if (noteIndex !== null) {
+    const path = workspaceNotes?.links.notes[noteIndex]
+    return path ? <ResponseInlineNoteLink path={path} href={props.href!}>{children}</ResponseInlineNoteLink> : <span>{children}</span>
   }
   return (
     <a {...props} target="_blank" rel="noopener noreferrer">
@@ -95,30 +120,43 @@ interface ExportSanitizeSchema {
   attributes?: Record<string, unknown[]>
 }
 
-function exportSanitizer(): RehypePlugins[number] {
+function exportSanitizer(tags: Record<string, string[]> = exportTags): RehypePlugins[number] {
   const sanitizer = defaultRehypePlugins.sanitize
   if (!Array.isArray(sanitizer)) return sanitizer
   const schema = sanitizer[1] as ExportSanitizeSchema
   const attributes = { ...schema.attributes }
-  for (const [tag, names] of Object.entries(exportTags)) attributes[tag] = [...(attributes[tag] ?? []), ...names]
+  for (const [tag, names] of Object.entries(tags)) attributes[tag] = [...(attributes[tag] ?? []), ...names]
   // Streamdown extends allowedTags only for its unchanged default plugin list.
   return [sanitizer[0], {
     ...schema,
-    tagNames: [...(schema.tagNames ?? []), ...Object.keys(exportTags)],
+    tagNames: [...(schema.tagNames ?? []), ...Object.keys(tags)],
     attributes,
   }] as RehypePlugins[number]
 }
-interface ExportImageTree {
+interface ExportElementTree {
   type: string
   tagName?: string
   properties?: Record<string, unknown>
-  children?: ExportImageTree[]
+  children?: ExportElementTree[]
+}
+
+// Run before raw HTML is parsed so only Markdown links can opt into PDF handling.
+function preparePdfLinks(prepare: (href: string) => string) {
+  return () => {
+    const visit = (node: ExportElementTree) => {
+      if (node.tagName === 'a' && typeof node.properties?.href === 'string') {
+        node.properties.href = prepare(node.properties.href)
+      }
+      node.children?.forEach(visit)
+    }
+    return visit
+  }
 }
 
 /** Preserve workspace-relative and raster data references before URL hardening. */
 function deferExportImageSources() {
-  return (tree: ExportImageTree) => {
-    const visit = (node: ExportImageTree) => {
+  return (tree: ExportElementTree) => {
+    const visit = (node: ExportElementTree) => {
       if (node.type === 'element' && node.tagName === 'img' && node.properties) {
         node.properties.dataNotegenExportSrc = typeof node.properties.src === 'string' ? node.properties.src : ''
         // The component below drops this URL; it is never mounted in the DOM.
@@ -160,8 +198,8 @@ const previewComponents: Components = {
 }
 const exportComponents: Components = {
   ...components,
-  img: (({ alt, title, 'data-notegen-export-src': source }: ComponentProps<'img'> & { 'data-notegen-export-src'?: string }) => (
-    <img alt={alt ?? ''} title={title} data-notegen-export-src={source ?? ''} />
+  img: (({ alt, title, width, height, 'data-notegen-export-src': source }: ComponentProps<'img'> & { 'data-notegen-export-src'?: string }) => (
+    <img alt={alt ?? ''} title={title} width={width} height={height} data-notegen-export-src={source ?? ''} />
   )) as Components['img'],
 }
 
@@ -174,9 +212,22 @@ export function StreamdownRenderer({
   translations,
   artifacts = EMPTY_ARTIFACT_LINKS,
   deferImages = false,
+  preparePdfLink,
   exportCodeHighlighter,
 }: StreamdownRendererProps) {
-  const { sources, workspaceFingerprint } = useChatResponseContext()
+  const { sources, workspaceFingerprint, workspaceNotes } = useChatResponseContext()
+  const conversationTitles = useContext(CreatedConversationLinksContext)?.titles
+  const noteLinks = interactive && !streaming ? workspaceNotes : undefined
+  const rehypePlugins = useMemo<RehypePlugins | undefined>(() => {
+    const base = deferImages ? exportRehypePlugins : undefined
+    if (!preparePdfLink) return base
+    return [preparePdfLinks(preparePdfLink), ...(base ?? [
+      defaultRehypePlugins.raw,
+      exportSanitizer(colorTags),
+      defaultRehypePlugins.undoubleClobberPrefix,
+      defaultRehypePlugins.harden,
+    ])]
+  }, [deferImages, preparePdfLink])
   const rendererPlugins = useMemo<PluginConfig>(() => exportCodeHighlighter
     ? { ...plugins, code: exportCodeHighlighter }
     : plugins, [exportCodeHighlighter])
@@ -185,11 +236,13 @@ export function StreamdownRenderer({
     remarkHtmlEmbedFiles,
     [remarkArtifacts, { targets: artifacts.artifacts, paths: artifacts.paths }],
     [remarkSourceLinks, { sourceKeys: sources.map(source => source.sourceKey) }],
-  ], [artifacts, sources])
+    [remarkConversationLinks, { titles: conversationTitles }],
+    [remarkNoteLinks, { links: noteLinks?.links }],
+  ], [artifacts, sources, noteLinks, conversationTitles])
   // Streamdown's memo comparison ignores remarkPlugins; new output metadata
   // must also update an otherwise unchanged final reply.
   const artifactKey = JSON.stringify({ paths: artifacts.paths, targets: artifacts.allowedPaths,
-    sources: sources.map(source => source.sourceKey), workspaceFingerprint })
+    sources: sources.map(source => source.sourceKey), workspaceFingerprint, noteRevision: noteLinks?.revision, conversationTitles })
   return (
     <div className={cn('streamdown-document w-full text-foreground', className)}>
       <MarkdownInteractionContext.Provider value={interactive}>
@@ -199,7 +252,7 @@ export function StreamdownRenderer({
           animated={streaming ? streamingAnimation : false}
           components={deferImages ? exportComponents : interactive ? components : previewComponents}
           allowedTags={deferImages ? exportTags : colorTags}
-          rehypePlugins={deferImages ? exportRehypePlugins : undefined}
+          rehypePlugins={rehypePlugins}
           controls={interactive && interactiveCodeBlocks ? interactiveControls : false}
           isAnimating={streaming}
           linkSafety={linkSafety}

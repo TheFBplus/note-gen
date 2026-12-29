@@ -65,14 +65,25 @@ export async function loadLocaleMessages(locale: SupportedLocale): Promise<Abstr
   return loaders[locale === 'en' ? 'en' : 'zh']();
 }
 
+// Bundled Chinese messages supply the complete fallback shape for every locale.
+type AppMessages = typeof import('../../messages/zh.json') & {
+  common: typeof import('../../messages/common/zh.json')
+}
+
 export async function loadMessagesWithFallback(
   locale: SupportedLocale
-): Promise<AbstractIntlMessages> {
+): Promise<AppMessages> {
   const chinese = await loadLocaleMessages(DEFAULT_LOCALE);
-  let messages = locale === DEFAULT_LOCALE
-    ? chinese
-    : mergeMessages(await loadLocaleMessages('en'), chinese);
+  const english = locale === DEFAULT_LOCALE ? undefined : await loadLocaleMessages('en');
+  return resolveLocaleMessages(locale, chinese, english) as AppMessages;
+}
 
+export function resolveLocaleMessages(
+  locale: SupportedLocale,
+  chinese: AbstractIntlMessages,
+  english?: AbstractIntlMessages
+): AbstractIntlMessages {
+  let messages = locale === DEFAULT_LOCALE || !english ? chinese : mergeMessages(english, chinese);
   for (const [, languages] of [...pluginLanguages].sort(([a], [b]) => b.localeCompare(a))) {
     for (const language of languages) {
       if (language.locale === locale) messages = mergeMessages(language.messages, messages);

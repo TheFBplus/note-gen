@@ -1,3 +1,4 @@
+import type { SpeechOptions } from '@/lib/speech/types'
 import {
   BotMessageSquare,
   LayoutTemplate,
@@ -8,6 +9,7 @@ import {
   DatabaseBackup,
   ArchiveRestore,
   ImageUp,
+  ImagePlus,
   FileCog,
   Book,
   KeyboardIcon,
@@ -83,6 +85,10 @@ const baseConfig: SettingNavigationItem[] = [
     anchor: 'ai',
   },
   {
+    icon: <ImagePlus className="size-4" />,
+    anchor: 'imageGeneration',
+  },
+  {
     icon: <Globe2 className="size-4" />,
     anchor: 'webSearch',
   },
@@ -143,17 +149,21 @@ export default baseConfig
 export type ModelType = 'chat' | 'image' | 'video' | 'tts' | 'stt' | 'embedding' | 'rerank';
 export type ProxyMode = 'inherit' | 'direct' | 'custom';
 export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-export type WebSearchProvider = 'auto' | 'zhipu' | 'tavily' | 'brave' | 'exa';
+export type WebSearchProvider = 'auto' | 'zhipu' | 'tavily' | 'brave' | 'exa' | 'keenable';
 export type WebSearchApiProvider = Exclude<WebSearchProvider, 'auto'>;
 export type WebSearchApiKeys = Partial<Record<WebSearchApiProvider, string>>;
 
 export interface ModelConfig {
+  imageApi?: import('@/lib/ai/image-preferences').ImageApi
+  imageWorkflow?: string
+  speech?: SpeechOptions
   id: string
   model: string
   modelType: ModelType
   temperature?: number
   topP?: number
   voice?: string
+  speed?: number
   enableStream?: boolean
   maxTokens?: number
   contextWindow?: number

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import type { JSONContent } from '@tiptap/core'
-import { Editor } from '@tiptap/core'
+import { Editor, flattenExtensions, sortExtensions, getExtensionField, type MarkdownTokenizer } from '@tiptap/core'
 import { combinedMarkdownExtensions } from './html-embed-upstream-schema'
 import { buildAgentMarkdownEdit } from '../src/app/core/main/editor/markdown/agent-markdown-edit'
 import { createMarkdownLexer, MARKDOWN_TOKENIZER_NAMES } from '../src/app/core/main/editor/markdown/markdown-tokenizers'
 import { MARKDOWN_LEXER_VERSION, type MarkdownLexerResponse } from '../src/app/core/main/editor/markdown/markdown-lexer-protocol'
-import { parsePreparedMarkdown } from '../src/app/core/main/editor/markdown/schema-markdown'
+import { parseEditorMarkdown } from '../src/app/core/main/editor/markdown/schema-markdown'
 import { renderHtmlEmbedMarkdown } from '../src/extensions/html-embed/markdown'
 import { withExtensionMessages } from '../src/extensions/locales/messages'
 import { loadMessagesWithFallback, registerPluginLanguages, unregisterPluginLanguages } from '../src/i18n/config'
@@ -23,6 +23,9 @@ const source = [header, start, 'Before paragraph.', '1. First\n   1. Nested\n2. 
   renderHtmlEmbedMarkdown({ type: 'htmlEmbed', attrs: inline }), '- [x] Done',
   renderHtmlEmbedMarkdown({ type: 'htmlEmbed', attrs: file }), 'After paragraph.', end].join('\n\n')
 const editor = new Editor({ extensions: combinedMarkdownExtensions(), content: source, contentType: 'markdown' })
+const tokenizerNames = sortExtensions(flattenExtensions(editor.extensionManager.baseExtensions))
+  .map(extension => getExtensionField<MarkdownTokenizer | undefined>(extension, 'markdownTokenizer')?.name).filter(Boolean)
+assert.deepEqual(tokenizerNames, MARKDOWN_TOKENIZER_NAMES, '组合 schema 必须命中实际 worker 缓存复用路径')
 const initial = editor.getJSON()
 assert.deepEqual(find(initial, 'htmlEmbed').map(n => ({ ...n.attrs })), [inline, file])
 assert.deepEqual(find(initial, 'wikiMetadata').map(n => n.attrs?.raw), [header, start, end])
@@ -43,9 +46,9 @@ for (const attrs of [inline, file]) {
   const saved = nested.getMarkdown()
   nested.commands.setContent(saved, { contentType: 'markdown' })
   assert.deepEqual(find(nested.getJSON(), 'htmlEmbed').map(node => ({ ...node.attrs })), [attrs])
-  assert.deepEqual(parsePreparedMarkdown(nested, {
+  assert.deepEqual(parseEditorMarkdown(nested, nestedSource, {
     source: nestedSource, tokens: createMarkdownLexer().lexer(nestedSource), tokenizerNames: MARKDOWN_TOKENIZER_NAMES, durationMs: 0, elapsedMs: 0,
-  }), nested.markdown!.parse(nestedSource))
+  }).json, nested.markdown!.parse(nestedSource))
   nested.destroy()
 }
 
@@ -57,7 +60,7 @@ Object.defineProperty(globalThis, 'self', { configurable: true, value: scope })
 try {
   await import(process.env.HTML_EMBED_WORKER_FIXTURE!)
   assert.deepEqual(messages[0], { type: 'ready', version: MARKDOWN_LEXER_VERSION })
-  for (const version of [3, 4]) {
+  for (const version of [3, 4, 5, 10]) {
     scope.onmessage!({ data: { type: 'tokenize', version, requestId: version, source } })
     assert.equal(messages.at(-1)?.type, 'error')
   }
@@ -68,8 +71,8 @@ try {
   assert.deepEqual(result.tokens, createMarkdownLexer().lexer(source))
   assert.deepEqual(result.tokenizerNames, MARKDOWN_TOKENIZER_NAMES)
   const prepared = { source, tokens: result.tokens, tokenizerNames: result.tokenizerNames, durationMs: 0, elapsedMs: 0 }
-  assert.deepEqual(parsePreparedMarkdown(editor, prepared), editor.markdown!.parse(source))
-  assert.equal(parsePreparedMarkdown(editor, { ...prepared, tokenizerNames: result.tokenizerNames.filter(n => n !== 'wikiMetadata') }), null)
+  assert.deepEqual(parseEditorMarkdown(editor, source, prepared).json, editor.markdown!.parse(source))
+  assert.deepEqual(parseEditorMarkdown(editor, source, { ...prepared, tokens: [], tokenizerNames: result.tokenizerNames.filter(n => n !== 'wikiMetadata') }).json, editor.markdown!.parse(source))
 } finally {
   if (descriptor) Object.defineProperty(globalThis, 'self', descriptor)
   else Reflect.deleteProperty(globalThis, 'self')

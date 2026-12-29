@@ -1,5 +1,6 @@
 "use client"
 
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import * as React from "react"
 import { CheckCircle2, ChevronDown, ChevronRight, ShieldAlert, XCircle } from "lucide-react"
 import { useTranslations } from "next-intl"
@@ -9,10 +10,15 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { ApprovalUi, type ApprovalUiModel } from "@/components/chat-ui/approval-ui"
 import { formatConfirmationPreview } from "@/lib/agent/tool-confirmation-display"
 import { agentDebugLog } from "@/lib/agent/debug-log"
+import type { AgentEditPreview } from "@/lib/agent/types"
 import emitter from "@/lib/emitter"
 import { formatAgentToolName } from "./agent-display-utils"
+import { EditorChangeDiff } from "./agent-change-diff"
+import { ScheduleApproval } from './schedule-approval'
 
-export interface PendingAgentConfirmation {
+export { EditorChangeDiff } from "./agent-change-diff"
+
+export interface PendingAgentConfirmation extends AgentEditPreview {
   id?: string
   runId?: string
   chatId?: number
@@ -21,12 +27,6 @@ export interface PendingAgentConfirmation {
   workspacePath?: string
   toolName: string
   params: Record<string, unknown>
-  previewParams?: Record<string, unknown>
-  originalContent?: string
-  modifiedContent?: string
-  filePath?: string
-  from?: number
-  to?: number
   canApproveForSession?: boolean
   sessionApprovalType?: "runtime-script"
   sessionApprovalKey?: string
@@ -34,10 +34,12 @@ export interface PendingAgentConfirmation {
 
 interface AgentApprovalPanelProps {
   pendingConfirmation?: PendingAgentConfirmation
-  onConfirm?: (scope?: "once" | "conversation") => void
+  onConfirm?: (scope?: "once" | "conversation" | "skill-task") => void
   onCancel?: () => void
   readOnly?: boolean
   embedded?: boolean
+  showProposedDiff?: boolean
+  outcome?: "applied" | "not-applied" | "cancelled" | "stale" | "unverified"
 }
 
 interface RemoteSkillRiskWarning {
@@ -60,16 +62,38 @@ export function AgentApprovalPanel({
   onCancel,
   readOnly = false,
   embedded = false,
+  showProposedDiff = false,
+  outcome,
 }: AgentApprovalPanelProps) {
   const t = useTranslations()
   const [expanded, setExpanded] = React.useState(false)
+  const [previewSkipped, setPreviewSkipped] = React.useState(false)
+  const [previewStale, setPreviewStale] = React.useState(false)
 
-  React.useEffect(() => {
-    setExpanded(false)
-  }, [pendingConfirmation?.id, pendingConfirmation?.toolName, pendingConfirmation?.params])
+  if (useInputsChanged([pendingConfirmation, readOnly])) {
+    setPreviewStale(false)
+  }
 
   React.useEffect(() => {
     if (readOnly) return
+    const stale = ({ filePath, version }: { filePath: string; version?: number }) => {
+      if (pendingConfirmation?.filePath === filePath
+        && (version === undefined || version === pendingConfirmation.version)) setPreviewStale(true)
+    }
+    emitter.on('editor-agent-diff-stale', stale)
+    return () => emitter.off('editor-agent-diff-stale', stale)
+  }, [pendingConfirmation, readOnly])
+
+  if (useInputsChanged([pendingConfirmation?.id, pendingConfirmation?.toolName, readOnly], true)) {
+    setExpanded(!readOnly && (pendingConfirmation?.toolName === "skill_exec_command" || pendingConfirmation?.toolName === "image_generate"))
+  }
+
+  if (useInputsChanged([pendingConfirmation, readOnly])) {
+    setPreviewSkipped(false)
+  }
+
+  React.useEffect(() => {
+    if (readOnly || pendingConfirmation?.kind === "file") return
     agentDebugLog("editor_diff_approval_state", {
       toolName: pendingConfirmation?.toolName,
       filePath: pendingConfirmation?.filePath,
@@ -90,6 +114,10 @@ export function AgentApprovalPanel({
       filePath: pendingConfirmation.filePath,
       from: pendingConfirmation.from,
       to: pendingConfirmation.to,
+      version: pendingConfirmation.version,
+      baseContent: pendingConfirmation.baseContent,
+      parseInlineMarkdown: pendingConfirmation.parseInlineMarkdown,
+      onSkipped: () => setPreviewSkipped(true),
     })
 
     return () => {
@@ -147,9 +175,11 @@ export function AgentApprovalPanel({
     }
   }, [])
 
-  if (!pendingConfirmation || !approvalPreview) {
-    return null
+  if (!pendingConfirmation) return null
+  if (!readOnly && ['conversation_schedule', 'conversation_schedule_update', 'conversation_run'].includes(pendingConfirmation.toolName)) {
+    return <ScheduleApproval key={pendingConfirmation.id} pending={pendingConfirmation} onConfirm={onConfirm} onCancel={onCancel} />
   }
+  if (!approvalPreview) return null
 
   const title = approvalPreview.titleKey === "record.chat.input.agent.confirmation.fallback.title"
     ? formatAgentToolName(pendingConfirmation.toolName)
@@ -171,11 +201,10 @@ export function AgentApprovalPanel({
         )
       )
     : []
-  const visibleFields = isRemoteSkillInstall
-    ? approvalPreview.fields.filter(
-        (field) => !["preview_id", "warnings", "skipped_symlinks"].includes(field.name)
-      )
-    : approvalPreview.fields
+  const visibleFields = approvalPreview.fields.filter(field => (
+    !["expectedContent", "workspaceIdentity", "expectedSelection"].includes(field.name)
+    && (!isRemoteSkillInstall || !["preview_id", "warnings", "skipped_symlinks"].includes(field.name))
+  ))
 
   const formatRiskWarning = (warning: RemoteSkillRiskWarning) => {
     const key = `record.chat.input.agent.confirmation.tools.install_remote_skill.risks.${warning.code}`
@@ -195,7 +224,11 @@ export function AgentApprovalPanel({
   const model: ApprovalUiModel = {
     fields: visibleFields.map(field => ({
       label: translateKey(field.labelKey, field.name),
-      value: formatFieldValue(field.value),
+      value: pendingConfirmation.toolName === 'image_generate' && field.name === 'target'
+        ? translateKey(`record.chat.input.agent.confirmation.tools.image_generate.${field.value}`, formatFieldValue(field.value))
+        : pendingConfirmation.toolName === 'image_generate' && field.name === 'size' && field.value === 'auto'
+          ? t('settings.imageGeneration.auto')
+          : formatFieldValue(field.value),
       format: field.displayType,
     })),
     warningTitle: translateKey(
@@ -210,6 +243,7 @@ export function AgentApprovalPanel({
   const summaryFieldNames = new Set([
     "filePath", "fileName", "folderPath", "sourcePath", "targetPath", "newName",
     "name", "skill_id", "script_id", "scriptName", "source",
+    ...(pendingConfirmation.toolName === "skill_exec_command" ? ["program", "language", "workdir"] : []),
   ])
   const summaryFields = visibleFields.filter(field => (
     summaryFieldNames.has(field.name)
@@ -236,6 +270,9 @@ export function AgentApprovalPanel({
             <CardDescription className="line-clamp-2 break-all" title={summary}>
               {summary}
             </CardDescription>
+            {pendingConfirmation.toolName === "skill_exec_command" && !readOnly && (
+              <CardDescription>{description}</CardDescription>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-1">
             {hasDetails && <CollapsibleTrigger asChild>
@@ -249,16 +286,25 @@ export function AgentApprovalPanel({
                 <XCircle data-icon="inline-start" />
                 {t("record.chat.input.agent.confirmation.cancel")}
               </Button>
+              {pendingConfirmation.canApproveSkillTask && <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                disabled={!onConfirm || previewStale}
+                onClick={() => onConfirm?.("skill-task")}
+              >
+                {t("record.chat.input.agent.confirmation.skillTask")}
+              </Button>}
               {pendingConfirmation.canApproveForSession && <Button
                 type="button"
                 size="sm"
                 variant="secondary"
-                disabled={!onConfirm}
+                disabled={!onConfirm || previewStale}
                 onClick={() => onConfirm?.("conversation")}
               >
                 {t("record.chat.input.agent.confirmation.session")}
               </Button>}
-              <Button type="button" size="sm" disabled={!onConfirm} onClick={() => onConfirm?.("once")}>
+              <Button type="button" size="sm" disabled={!onConfirm || previewStale} onClick={() => onConfirm?.("once")}>
                 <CheckCircle2 data-icon="inline-start" />
                 {isRemoteSkillInstall
                   ? riskWarnings.length > 0
@@ -275,6 +321,21 @@ export function AgentApprovalPanel({
             </>}
           </div>
         </CardHeader>
+
+        {pendingConfirmation.originalContent !== undefined && pendingConfirmation.modifiedContent !== undefined && (
+          <CardContent className="flex min-w-0 flex-col gap-2">
+            {outcome && <p role="status" className="text-sm text-muted-foreground">{t(`record.chat.input.agent.changes.${outcome}`)}</p>}
+            {previewStale && !outcome && <p role="status" className="text-sm text-muted-foreground">{t("record.chat.input.agent.changes.stalePreview")}</p>}
+            {previewSkipped && !previewStale && !outcome && <p role="status" className="text-sm text-muted-foreground">{t("record.chat.input.agent.changes.inlineUnavailable")}</p>}
+            <EditorChangeDiff
+              before={pendingConfirmation.originalContent}
+              after={pendingConfirmation.modifiedContent}
+              defaultOpen={!readOnly || showProposedDiff}
+              proposed={outcome !== "applied"}
+              showLineEndings={pendingConfirmation.from === undefined && pendingConfirmation.to === undefined}
+            />
+          </CardContent>
+        )}
 
         {model.warnings.length > 0 && <CardContent className="min-w-0">
           <ApprovalUi model={{ ...model, fields: [] }} />

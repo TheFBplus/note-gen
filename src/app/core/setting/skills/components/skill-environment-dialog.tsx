@@ -1,5 +1,6 @@
 'use client'
 
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { useEffect, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { openUrl } from '@tauri-apps/plugin-opener'
@@ -46,11 +47,14 @@ export function SkillEnvironmentDialog({ skillId, scope, onChanged }: { skillId:
   const dependencies = DOCUMENT_DEPENDENCIES[skillId]
   const mobile = isMobileDevice()
 
+  if (useInputsChanged([open, refreshKey, skillId, scope, mobile], true) && open && !mobile) {
+    setLoading(true)
+    setError(null)
+  }
+
   useEffect(() => {
     if (!open || mobile) return
     let active = true
-    setLoading(true)
-    setError(null)
     void inspectSkillEnvironment(skillId, scope)
       .then(result => { if (active) setStatus(result) })
       .catch(reason => { if (active) setError(reason instanceof Error ? reason.message : String(reason)) })
@@ -93,7 +97,9 @@ export function SkillEnvironmentDialog({ skillId, scope, onChanged }: { skillId:
   return (
     <Dialog open={open} onOpenChange={value => { if (!installing) setOpen(value) }}>
       <DialogTrigger asChild>
-        <Button variant="ghost" size="icon-sm" aria-label={t('title')} title={t('title')}><Settings2 /></Button>
+        <Button variant="outline" size="sm">
+          <Settings2 data-icon="inline-start" />{t('title')}
+        </Button>
       </DialogTrigger>
       <DialogContent className="max-h-[85dvh] overflow-y-auto" showCloseButton={!installing}>
         <DialogHeader>

@@ -50,7 +50,8 @@ try {
         value: { sources, artifacts: EMPTY_ARTIFACT_LINKS, isPreview: true },
       }, createElement(StreamdownRenderer, { markdown: '[Wiki source](article:notes/source.md)' })),
     )))
-    assert.equal(target.querySelector('a')?.getAttribute('href'), `#notegen-source-${sources.length - 1}`)
+    // 上游新版预览明确禁止来源导航；来源索引变化仍需保留标签且不产生可点击链接。
+    assert.equal(target.querySelector('a'), null)
     assert.ok(target.textContent?.includes('Wiki source'))
   }
 } finally { root.unmount(); target.remove() }

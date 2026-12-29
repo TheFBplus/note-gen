@@ -1,10 +1,13 @@
 import { Store } from '@tauri-apps/plugin-store'
 import { mergeSyncData, shouldExcludeFromSync } from '@/config/sync-exclusions'
 import { executeRecordTransaction, getDb, type RecordStatement } from '@/db'
-import { recordTagIds } from '@/lib/record-tags'
+import { recordTagIds, UNTAGGED_NAME } from '@/lib/record-tags'
 import { normalizeTagBoolean } from '@/lib/tag-sync'
+import { conversationArchiveAssignment, conversationArchiveFields } from '@/lib/sync/conversation-archive'
 import type { SyncObjectKind } from './protocol'
 import { assertMarkIdentityUnambiguous, localizeCanvasRecords } from './references'
+import { filterOfficialSyncSettings } from './official-settings'
+import { isOfficialSyncOrigin } from './service-source'
 
 const DOMAIN_CONFIG = {
   tag: {
@@ -21,7 +24,7 @@ const DOMAIN_CONFIG = {
   },
   conversation: {
     table: 'conversations', key: 'syncId', numeric: false,
-    columns: ['syncId', 'syncUpdatedAt', 'title', 'createdAt', 'updatedAt', 'messageCount', 'isPinned'],
+    columns: ['syncId', 'syncUpdatedAt', 'title', 'createdAt', 'updatedAt', 'messageCount', 'isPinned', 'archivedAt', 'archiveUpdatedAt'],
   },
   message: {
     table: 'chats', key: 'syncId', numeric: false,
@@ -71,6 +74,11 @@ export function getComparableStructuredValue(domain: string, source: Record<stri
   for (const field of fields) value[field] = source[field] === undefined ? defaults[field] ?? null : source[field]
   if (!config.numeric && value[config.key] == null && localKey !== undefined) value[config.key] = localKey
   normalizeStructuredBooleans(value)
+  if (typedDomain === 'conversation') {
+    delete value.archivedAt
+    delete value.archiveUpdatedAt
+    Object.assign(value, conversationArchiveFields(source))
+  }
   if (typedDomain === 'mark') {
     if (value.sourceId == null && localKey !== undefined) value.sourceId = localKey
     value.tagIds = recordTagIds({ tagId: typeof source.tagId === 'number' ? source.tagId : 0,
@@ -94,16 +102,20 @@ export async function applyStructuredPayload(
   objectId: string,
   kind: SyncObjectKind,
   payload: Record<string, unknown>,
+  replace = false,
 ) {
   const domain = String(payload.domain ?? '')
   if (domain === 'setting') {
-    await applySettings(payload.value)
-    const profiles = await (await getDb()).select<Array<{ toggles: string }>>(
-      `select p.domain_toggles as toggles from self_hosted_workspace_bindings b
+    const profiles = await (await getDb()).select<Array<{ toggles: string; serverUrl: string }>>(
+      `select p.domain_toggles as toggles, p.server_url as serverUrl from self_hosted_workspace_bindings b
        join self_hosted_sync_profiles p on p.id = b.profile_id where b.workspace_id = $1 limit 1`, [workspaceId],
     )
-    const toggles = JSON.parse(profiles[0]?.toggles ?? '{}') as Record<string, boolean>
-    if (toggles.memories !== false && isRecord(payload.memoryPolicy)
+    const profile = profiles[0]
+    if (!profile) throw new Error('SELF_HOSTED_PREVIEW_CONNECTION_REQUIRED')
+    const official = isOfficialSyncOrigin(profile.serverUrl)
+    await applySettings(payload.value, official)
+    const toggles = JSON.parse(profile.toggles) as Record<string, boolean>
+    if (!official && toggles.memories !== false && isRecord(payload.memoryPolicy)
       && typeof payload.memoryPolicy.generateMemories === 'boolean'
       && typeof payload.memoryPolicy.generationStartedAt === 'number'
       && typeof payload.memoryPolicy.updatedAt === 'number') {
@@ -125,6 +137,11 @@ export async function applyStructuredPayload(
   const database = await getDb()
   const row = { ...payload.value }
   normalizeStructuredBooleans(row)
+  if (typedDomain === 'conversation') {
+    const archive = conversationArchiveFields(row)
+    row.archivedAt = archive.archivedAt ?? null
+    row.archiveUpdatedAt = archive.archiveUpdatedAt ?? null
+  }
   if (typedDomain === 'mark' && !row.sourceId) row.sourceId = objectId
   const references = isRecord(payload.references) ? payload.references : {}
   if (typedDomain === 'canvas' && typeof row.content === 'string') {
@@ -164,6 +181,15 @@ export async function applyStructuredPayload(
   const existing = await mappingLocalKey(workspaceId, objectId, typedDomain)
   let localKey: string | number
   let mappingKey: string
+  if (typedDomain === 'tag' && row.name === UNTAGGED_NAME && row.isLocked === 1) {
+    const [destination] = await database.select<{ id: number }[]>(
+      'select id from tags where name = $1 and isLocked = 1 order by id limit 1', [UNTAGGED_NAME],
+    )
+    if (destination) {
+      await upsertMapping(workspaceId, objectId, kind, 'tag:' + destination.id)
+      return
+    }
+  }
   if (typedDomain === 'mark') {
     const stableKey = String(row.sourceId)
     const match = await matchingMarkId(stableKey, existing)
@@ -184,7 +210,10 @@ export async function applyStructuredPayload(
     .filter(column => row[column] !== undefined)
   const placeholders = columns.map((_, index) => `$${index + 1}`)
   const updates = columns.filter(column => column !== config.key)
-    .map(column => `${column} = excluded.${column}`)
+    .map(column => typedDomain === 'conversation'
+      && (column === 'archivedAt' || column === 'archiveUpdatedAt' || column === 'syncUpdatedAt')
+      ? conversationArchiveAssignment(column, replace)
+      : `${column} = excluded.${column}`)
   await suppressSyncTriggers(async () => {
     await database.execute(
       `insert into ${config.table}(${columns.join(', ')}) values (${placeholders.join(', ')})
@@ -290,14 +319,15 @@ export async function deleteStructuredObject(workspaceId: string, objectId: stri
   return true
 }
 
-async function applySettings(value: unknown) {
+async function applySettings(value: unknown, official: boolean) {
   if (!isRecord(value)) return
   const store = await Store.load('store.json')
   const local = Object.fromEntries(await store.entries()) as Record<string, unknown>
-  const excludeSensitiveConfig = await store.get<boolean>('excludeSensitiveConfig') !== false
-  const merged = mergeSyncData(local, value, { excludeSensitiveConfig })
+  const excludeSensitiveConfig = official || await store.get<boolean>('excludeSensitiveConfig') !== false
+  const merged = official ? filterOfficialSyncSettings(value) : mergeSyncData(local, value, { excludeSensitiveConfig })
+  if (official && Object.keys(merged).length === 0) return
   for (const [key, nextValue] of Object.entries(merged)) {
-    if (shouldExcludeFromSync(key, { excludeSensitiveConfig })) continue
+    if (!official && shouldExcludeFromSync(key, { excludeSensitiveConfig })) continue
     if (local[key] !== nextValue) await store.set(key, nextValue)
   }
   await store.save()

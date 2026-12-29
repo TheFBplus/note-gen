@@ -1,6 +1,8 @@
-import { getDb } from "./index"
+import { ensureChatColumns, executeRecordTransaction, getDb } from "./index"
 import { insertActivityEvent } from './activity'
 import { truncateActivityText } from '@/lib/activity/events'
+import { readScheduleRecord } from '@/lib/chat-schedule/record'
+import { markdownBodyPreview } from '@/lib/markdown-to-plain-text'
 import { v4 as uuid, v5 as uuidv5 } from 'uuid'
 import { enqueueAutoDataSync } from '@/lib/sync/auto-data-sync-queue'
 import {
@@ -86,188 +88,49 @@ export async function initChatsDb() {
       agentHistory text default null,
       thinking text default null,
       quoteData text default null,
-      uiBlocks text default null
+      uiBlocks text default null,
+      ragSourceDetails text,
+      condensedFrom text,
+      originalTokenCount integer,
+      originalMessageCount integer,
+      condensedAt integer,
+      condensedContent text,
+      conversationId integer,
+      syncId text,
+      syncUpdatedAt integer
     )
   `)
-  
-  // 迁移：为现有表添加 ragSources 列（如果不存在）
-  try {
-    await db.execute(`
-      alter table chats add column ragSources text default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-    // SQLite 会抛出 "duplicate column name" 错误
-  }
-  
-  // 迁移：为现有表添加 agentHistory 列（如果不存在）
-  try {
-    await db.execute(`
-      alter table chats add column agentHistory text default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
 
-  try {
-    await db.execute(`alter table chats add column uiBlocks text default null`)
-  } catch {
-    // Idempotent migration.
-  }
-  
-  // 迁移：为现有表添加 images 列（如果不存在）
-  try {
-    await db.execute(`
-      alter table chats add column images text default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
+  await ensureChatColumns('chats', {
+    ragSources: 'text', agentHistory: 'text', uiBlocks: 'text', images: 'text',
+    imageAnalyses: 'text', attachments: 'text', thinking: 'text', quoteData: 'text',
+    ragSourceDetails: 'text', condensedFrom: 'text', originalTokenCount: 'integer',
+    originalMessageCount: 'integer', condensedAt: 'integer', condensedContent: 'text',
+    conversationId: 'integer', syncId: 'text', syncUpdatedAt: 'integer',
+  })
 
-  // 迁移：保存图片识别状态和结果，供多轮对话继续引用
-  try {
-    await db.execute(`
-      alter table chats add column imageAnalyses text default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
-
-  // 迁移：附件历史只保存可同步的展示信息，不保存本地路径
-  try {
-    await db.execute(`
-      alter table chats add column attachments text default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
-  
-  // 迁移：为现有表添加 thinking 列（如果不存在）
-  try {
-    await db.execute(`
-      alter table chats add column thinking text default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
-  
-  // 迁移：为现有表添加 quoteData 列（如果不存在）
-  try {
-    await db.execute(`
-      alter table chats add column quoteData text default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
-
-  // 迁移：为现有表添加 ragSourceDetails 列（如果不存在）
-  try {
-    await db.execute(`
-      alter table chats add column ragSourceDetails text default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
-
-  // 迁移：为现有表添加 condensedFrom 列（如果不存在）
-  try {
-    await db.execute(`
-      alter table chats add column condensedFrom text default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
-
-  // 迁移：为现有表添加 originalTokenCount 列（如果不存在）
-  try {
-    await db.execute(`
-      alter table chats add column originalTokenCount integer default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
-
-  // 迁移：为现有表添加 originalMessageCount 列（如果不存在）
-  try {
-    await db.execute(`
-      alter table chats add column originalMessageCount integer default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
-
-  // 迁移：为现有表添加 condensedAt 列（如果不存在）
-  try {
-    await db.execute(`
-      alter table chats add column condensedAt integer default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
-
-  // 迁移：为现有表添加 condensedContent 列（如果不存在）
-  try {
-    await db.execute(`
-      alter table chats add column condensedContent text default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
-
-  // 迁移：为现有表添加 conversationId 列（如果不存在）
-  // 注意：这个迁移已移到 conversations.ts 的 initConversationsDb 中执行
-  // 这里保留是为了向后兼容，如果 conversations 初始化失败，这里会确保列存在
-  try {
-    await db.execute(`
-      alter table chats add column conversationId integer default null
-    `)
-  } catch {
-    // 如果列已存在，忽略错误
-  }
-
-  try {
-    await db.execute(`alter table chats add column syncId text default null`)
-  } catch {
-    // Idempotent migration.
-  }
-  try {
-    await db.execute(`alter table chats add column syncUpdatedAt integer default null`)
-  } catch {
-    // Idempotent migration.
-  }
-
-  const legacyChats = await db.select<Array<{
-    id: number
-    conversationId: number | null
-    createdAt: number
-    role: Role
-    type: ChatType
-    content: string | null
-  }>>(
-    `select id, conversationId, createdAt, role, type, content
-     from chats where syncId is null or syncUpdatedAt is null`,
-    []
-  )
-  for (const chat of legacyChats) {
-    const syncId = uuidv5(
-      JSON.stringify([
-        'chat',
-        chat.conversationId,
-        chat.id,
-        chat.createdAt,
-        chat.role,
-        chat.type,
-      ]),
-      LEGACY_CHAT_SYNC_NAMESPACE,
+  // An up-to-date database has no entries in this partial index. Do not
+  // scan message bodies and agent histories at every launch.
+  await db.execute(`create index if not exists idx_chats_missing_sync
+    on chats(id) where syncId is null or syncUpdatedAt is null`)
+  while (true) {
+    const legacy = await db.select<Pick<Chat, 'id' | 'conversationId' | 'createdAt' | 'role' | 'type'>[]>(
+      `select id, conversationId, createdAt, role, type from chats
+       where syncId is null or syncUpdatedAt is null order by id limit 256`
     )
-    await db.execute(
-      `update chats
-       set syncId = coalesce(syncId, $1), syncUpdatedAt = coalesce(syncUpdatedAt, createdAt)
-       where id = $2`,
-      [syncId, chat.id]
-    )
+    if (!legacy.length) break
+    await executeRecordTransaction(legacy.map(chat => ({
+      sql: `update chats set syncId = coalesce(syncId, $1), syncUpdatedAt = coalesce(syncUpdatedAt, createdAt, 0)
+        where id = $2 and (syncId is null or syncUpdatedAt is null)`,
+      values: [uuidv5(JSON.stringify(['chat', chat.conversationId, chat.id, chat.createdAt, chat.role, chat.type]),
+        LEGACY_CHAT_SYNC_NAMESPACE), chat.id],
+    })))
   }
   await db.execute(`create unique index if not exists idx_chats_sync_id on chats(syncId)`)
+  await db.execute(`
+    create index if not exists idx_chats_conversation_created
+    on chats(conversationId, createdAt desc, id desc)
+  `)
 }
 
 // 插入一条 chat
@@ -298,6 +161,49 @@ export async function insertChat(chat: Omit<Chat, 'id' | 'createdAt'>) {
   return result
 }
 
+// 后台创建对话，避免空会话或首条消息出现在当前聊天中。
+export async function createConversationWithFirstMessage(title: string, content: string, tagId: number, role: Role) {
+  const syncId = uuid()
+  const messageSyncId = uuid()
+  const now = Date.now()
+  const version = await nextConversationSyncTimestamp()
+  await executeRecordTransaction([
+    {
+      sql: `insert into conversations (syncId, syncUpdatedAt, title, createdAt, updatedAt, messageCount, isPinned)
+            values ($1, $2, $3, $4, $4, 1, 0)`,
+      values: [syncId, version, title, now],
+      expectedRows: 1,
+    },
+    {
+      sql: `insert into chats (syncId, syncUpdatedAt, tagId, conversationId, content, role, type, inserted, createdAt)
+            select $1, $2, $3, id, $4, $5, 'chat', 0, $6 from conversations where syncId = $7`,
+      values: [messageSyncId, version, tagId, content, role, now, syncId],
+      expectedRows: 1,
+    },
+  ])
+  enqueueConversationAutoSync('conversation-created')
+  const db = await getDb()
+  const [message] = await db.select<Chat[]>('select * from chats where syncId = $1', [messageSyncId])
+  return { syncId, message }
+}
+
+// Legacy handoffs saved the first assistant message and the conversation
+// together. The local conversation ID can change on another device.
+export async function findHandoffConversation(createdAt: number, content: string) {
+  const db = await getDb()
+  const rows = await db.select<Array<{ syncId: string }>>(
+    `select c.syncId from conversations c
+     join chats m on m.id = (
+       select id from chats where conversationId = c.id order by createdAt, id limit 1
+     )
+     where c.createdAt = $1 and m.createdAt = $1
+       and m.role = 'system' and m.type = 'chat' and m.content = $2
+     limit 2`,
+    [createdAt, content],
+  )
+  return rows.length === 1 ? rows[0].syncId : undefined
+}
+
 // 获取所有 chats
 export async function getChats(tagId: number) {
   const db = await getDb()
@@ -312,10 +218,84 @@ export async function getChats(tagId: number) {
 export async function getChatsByConversation(conversationId: number) {
   const db = await getDb()
   const result = await db.select<Chat[]>(
-    "select * from chats where conversationId = $1 order by createdAt",
+    "select * from chats where conversationId = $1 order by createdAt, id",
     [conversationId]
   )
   return result
+}
+
+export interface ConversationPreview {
+  conversationId: number
+  chatId: number
+  preview: string
+}
+
+export async function getConversationPreviews(query: string, ids?: readonly number[]): Promise<ConversationPreview[]> {
+  if (ids?.length === 0) return []
+  const db = await getDb()
+  const keyword = query.trim()
+  const params = [keyword, ' \t\n\r\u00a0\u3000']
+  if (ids) params.push(JSON.stringify(ids))
+  // 浏览时保留最近消息末尾的段落结构，搜索时仍返回命中位置附近的原文。
+  const rows = await db.select<ConversationPreview[]>(
+    `select c.id as conversationId, m.id as chatId,
+            case when $1 = '' then substr(rtrim(m.content, $2), -4096)
+                 else substr(m.content, max(1, instr(lower(m.content), lower($1)) - 8), 120)
+            end as preview
+     from conversations c
+     join chats m on m.id = (
+       select id from chats
+       where conversationId = c.id and type in ('chat', 'note')
+         and case when $1 = '' then ltrim(content, $2) <> ''
+                  else instr(lower(content), lower($1)) > 0 end
+       order by createdAt desc, id desc
+       limit 1
+     )
+     where c.messageCount > 0
+       ${ids ? 'and c.id in (select value from json_each($3))' : ''}`,
+    params
+  )
+  return rows.map(row => ({
+    ...row,
+    preview: keyword ? row.preview.replace(/[\r\n\t]+/g, ' ').trim() : markdownBodyPreview(row.preview),
+  }))
+}
+
+// 仅查询可见的消息正文，避免把推理、工具记录和附件元数据带入其他对话。
+export async function getConversationTextPage(
+  conversationId: number, query: string, offset: number, limit: number,
+  segment?: { messageId: number; start: number },
+) {
+  const db = await getDb()
+  const rows = await db.select<Array<{
+    id: number
+    role: Role
+    createdAt: number
+    content: string
+    start: number
+    total: number
+  }>>(
+    `with page as (
+       select id, role, createdAt, content, length(content) as total,
+              case when $1 = '' then $2 when length(content) <= $3 then 0
+                   else max(0, instr(lower(content), lower($1)) - 401) end as start
+       from chats
+       where conversationId = $4 and type in ('chat', 'note') and content <> ''
+         and ($5 is null or id = $5) and ($1 = '' or instr(lower(content), lower($1)) > 0)
+       order by createdAt, id limit $6 offset $7
+     )
+     select id, role, createdAt, substr(content, start + 1, $3) as content, start, total
+     from page order by createdAt, id`,
+    [query, segment?.start ?? 0, 2000, conversationId, segment?.messageId ?? null, limit, offset]
+  )
+  return rows.map(({ total, start, role, ...row }) => {
+    const end = start + Array.from(row.content).length
+    return {
+      ...row, role: role === 'user' ? 'user' : 'assistant',
+      truncated: start > 0 || end < total,
+      start, nextStart: end < total ? end : null,
+    }
+  })
 }
 
 export async function getChatById(id: number): Promise<Chat | undefined> {
@@ -325,6 +305,23 @@ export async function getChatById(id: number): Promise<Chat | undefined> {
     [id]
   )
   return chats[0]
+}
+
+/** Update only the review history, without overwriting a concurrent message edit. */
+export async function updateChatAgentHistory(chatId: number, expected: string | undefined, history: string): Promise<boolean> {
+  const db = await getDb()
+  const syncUpdatedAt = await nextConversationSyncTimestamp()
+  const result = await db.execute(
+    'update chats set agentHistory = $1, syncUpdatedAt = $2 where id = $3 and agentHistory is $4',
+    [history, syncUpdatedAt, chatId, expected ?? null],
+  )
+  if (result.rowsAffected === 0) return false
+  const chats = await db.select<Array<{ conversationId: number | null }>>(
+    'select conversationId from chats where id = $1', [chatId],
+  )
+  await touchConversationSyncVersion(chats[0]?.conversationId, syncUpdatedAt)
+  enqueueConversationAutoSync('agent-change-reverted')
+  return true
 }
 
 export async function updateChatUiBlocks(chatId: number, uiBlocks: string): Promise<void> {
@@ -420,6 +417,21 @@ export async function deleteAllChats() {
 // 更新一条 chat
 export async function updateChat(chat: Chat) {
   const db = await getDb()
+  const scheduled = readScheduleRecord(chat.agentHistory)
+  if (scheduled && chat.syncId && chat.conversationId) {
+    // A clear, sync replacement or archive may have removed the placeholder.
+    // Match its global identity before publishing the result or notifying.
+    const syncUpdatedAt = await nextConversationSyncTimestamp()
+    const result = await db.execute(`update chats set content = $1, agentHistory = $2,
+      ragSources = $3, ragSourceDetails = $4, syncUpdatedAt = $5
+      where id = $6 and syncId = $7 and conversationId = $8`,
+      [chat.content, chat.agentHistory, chat.ragSources, chat.ragSourceDetails,
+        syncUpdatedAt, chat.id, chat.syncId, chat.conversationId])
+    if (!result.rowsAffected) throw new Error('SCHEDULE_MESSAGE_UNAVAILABLE')
+    await touchConversationSyncVersion(chat.conversationId, syncUpdatedAt)
+    enqueueConversationAutoSync('chat-updated')
+    return result
+  }
   const existing = await db.select<Array<{ conversationId: number | null }>>(
     'select conversationId from chats where id = $1',
     [chat.id]

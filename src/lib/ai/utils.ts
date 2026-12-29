@@ -1,6 +1,7 @@
 import { toast } from "@/hooks/use-toast";
 import { Store } from "@tauri-apps/plugin-store";
 import type OpenAI from 'openai';
+import { availableAiProviders } from '@/app/model-config'
 import { AiConfig } from "@/app/core/setting/config";
 import { readFile } from "@tauri-apps/plugin-fs";
 import { platform } from "@tauri-apps/plugin-os";
@@ -11,7 +12,7 @@ import {
 } from './system-prompt';
 import { loadWebSearchSettings } from '@/lib/web-search/settings';
 import { isBuiltInOpenAIProvider, isMainlandChinaAppStore } from './storefront-policy';
-import { createTranslator, type AbstractIntlMessages } from 'next-intl';
+import { createTranslator } from 'next-intl';
 import { DEFAULT_LOCALE, LANGUAGE_STORAGE_KEY, loadMessagesWithFallback, normalizeLocale } from '@/i18n/config';
 import fallbackCommonMessages from '../../../messages/common/zh.json';
 
@@ -79,9 +80,9 @@ export async function getAISettingsByModelId(
   loadedStore?: Store
 ): Promise<AiConfig | undefined> {
   const store = loadedStore ?? await Store.load('store.json')
-  const aiConfigs = await store.get<AiConfig[]>('aiModelList')
+  const aiConfigs = availableAiProviders(await store.get<AiConfig[]>('aiModelList') ?? [])
 
-  if (!modelId || !aiConfigs) {
+  if (!modelId || !aiConfigs.length) {
     return undefined
   }
   const webSearchSettings = await loadWebSearchSettings(store, { aiConfigs, modelId })
@@ -261,7 +262,7 @@ export async function handleAIError(
     return null
   }
   let locale = DEFAULT_LOCALE
-  let messages: AbstractIntlMessages = { common: fallbackCommonMessages }
+  let messages: { common: typeof fallbackCommonMessages } = { common: fallbackCommonMessages }
   try {
     locale = normalizeLocale(typeof window === 'undefined' ? null : localStorage.getItem(LANGUAGE_STORAGE_KEY))
     messages = await loadMessagesWithFallback(locale)

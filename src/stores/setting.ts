@@ -1,17 +1,23 @@
+import { defaultImagePreferences, normalizeImagePreferences, normalizeImageSize, type ImagePreferences, type ImageSize } from '@/lib/ai/image-preferences'
 import { Store } from '@tauri-apps/plugin-store'
+import { supportsSelfHostedSync } from '@/lib/check'
 import { emit } from '@tauri-apps/api/event'
 import { create } from 'zustand'
 import { getVersion } from '@tauri-apps/api/app'
 import { AiConfig } from '@/app/core/setting/config'
 import { GitlabInstanceType } from '@/lib/sync/gitlab.types'
 import { GiteaInstanceType } from '@/lib/sync/gitea.types'
-import { noteGenDefaultModels, noteGenModelKeys } from '@/app/model-config'
+import { getGiteaConnection, giteaLegacyConnectionKeys, setGiteaEndpoint, setGiteaToken, type GiteaConnection } from '@/lib/sync/gitea-connection'
+import { SyncStateEnum } from '@/lib/sync/github.types'
+import useSyncStore from './sync'
+import { availableAiProviders, isHiddenIosProvider, isNoteGenModelSelection, noteGenDefaultModels, noteGenModelKeys, saveAiProviders, supportsNoteGenModels } from '@/app/model-config'
 import { CustomThemeColors } from '@/types/theme'
 import { applyThemeColors, removeThemeColors } from '@/lib/theme-utils'
 import { getNormalizedImageHosting } from '@/lib/image-hosting-config'
-import { normalizeSpeechMode } from '@/lib/speech/preferences'
-import type { SpeechMode } from '@/lib/speech/types'
+import { normalizeDictationMode, normalizeSpeechMode } from '@/lib/speech/preferences'
+import type { DictationMode, SpeechMode } from '@/lib/speech/types'
 import { applyNoteGenDefaultConfig, loadNoteGenDefaultConfig } from '@/lib/ai/notegen-default-models-runtime'
+import { migrateWnapiProvider } from '@/lib/ai/provider-templates-runtime'
 import { excludeBuiltInOpenAIProviders, isMainlandChinaAppStore } from '@/lib/ai/storefront-policy'
 import { enqueueAutoDataSync, isAutoDataSyncApplyingRemote } from '@/lib/sync/auto-data-sync-queue'
 import type { InitialDataSyncStrategy } from '@/lib/sync/auto-data-sync-queue'
@@ -50,6 +56,7 @@ import {
   DEFAULT_RECORD_SORT_MODE,
   DEFAULT_RECORD_VIEW_MODE,
   normalizeRecordSortMode,
+  normalizeRecordToolbarOrder,
   normalizeRecordViewMode,
   type RecordSortMode,
   type RecordViewMode,
@@ -134,7 +141,22 @@ async function withSettingsHydration(load: () => Promise<void>): Promise<void> {
   }
 }
 
-interface SettingState {
+export const defaultEditorTools = {
+  showSelectionToolbar: true,
+  enableSlashCommand: true,
+  showBlockHandle: true,
+  showImageToolbar: true,
+  showTableToolbar: true,
+}
+
+const defaultEditorToggles = {
+  ...defaultEditorTools,
+  typewriterMode: false,
+  writingFocusMode: false,
+}
+type EditorToggles = typeof defaultEditorToggles
+
+interface SettingState extends EditorToggles {
   initSettingData: (options?: { hydrateOnly?: boolean }) => Promise<void>
 
   version: string
@@ -171,6 +193,12 @@ interface SettingState {
   primaryModel: string
   setPrimaryModel: (primaryModel: string) => void
 
+  imagePreferences: ImagePreferences
+  setImagePreferences: (patch: Partial<ImagePreferences>) => void
+  imageGenerationModel: string
+  setImageGenerationModel: (id: string) => Promise<void>
+  imageGenerationSize: ImageSize
+  setImageGenerationSize: (size: ImageSize) => Promise<void>
   editorModel: string
   setEditorModel: (editorModel: string) => Promise<void>
 
@@ -204,6 +232,12 @@ interface SettingState {
   textToSpeechMode: SpeechMode
   setTextToSpeechMode: (mode: SpeechMode) => Promise<void>
 
+  autoLinkOpenContent: boolean
+  setAutoLinkOpenContent: (enabled: boolean) => Promise<void>
+  autoConversationTitle: boolean
+  setAutoConversationTitle: (enabled: boolean) => Promise<void>
+  dictationMode: DictationMode
+  setDictationMode: (mode: DictationMode) => Promise<void>
   speechToTextMode: SpeechMode
   setSpeechToTextMode: (mode: SpeechMode) => Promise<void>
 
@@ -288,13 +322,15 @@ interface SettingState {
   setGiteaCustomUrl: (customUrl: string) => Promise<void>
 
   giteaAccessToken: string
-  setGiteaAccessToken: (giteaAccessToken: string) => void
+  setGiteaAccessToken: (giteaAccessToken: string, endpoint: string, repositoryScope: string) => Promise<void>
+  giteaConnectionRevision: string
+  giteaRepositoryScope: string
+  refreshGiteaConnection: () => Promise<void>
 
   giteaAutoSync: string
   setGiteaAutoSync: (giteaAutoSync: string) => Promise<void>
 
   giteaUsername: string
-  setGiteaUsername: (giteaUsername: string) => Promise<void>
 
   // 主要备份方式设置
   primaryBackupMethod: 'local' | 'github' | 'gitee' | 'gitlab' | 'gitea' | 's3' | 'webdav' | 'cloudFolder' | 'selfHosted'
@@ -388,7 +424,8 @@ interface SettingState {
   recordCompletionBehavior: RecordCompletionBehavior
   setRecordCompletionBehavior: (behavior: RecordCompletionBehavior) => Promise<void>
 
-  // 移动端保留原生统计；桌面端由官方插件提供。
+  setEditorToggle: (key: keyof EditorToggles, enabled: boolean) => Promise<void>
+  // 统计插件已显示全文字数时，原生状态栏只显示选区字数。
   showEditorStats: boolean
   setShowEditorStats: (show: boolean) => Promise<void>
 
@@ -468,6 +505,20 @@ let pendingSettingPersistState: SettingState | null = null
 const pendingSettingPersistKeys = new Set<string>()
 const pendingSettingSyncKeys = new Set<string>()
 let settingPersistQueue = Promise.resolve()
+const giteaSettingsViewKeys = new Set<string>([
+  ...giteaLegacyConnectionKeys, 'giteaConnectionRevision', 'giteaRepositoryScope', 'giteaCustomSyncRepo',
+])
+
+function giteaSettingsView(connection: GiteaConnection) {
+  return {
+    giteaInstanceType: connection.instanceType,
+    giteaCustomUrl: connection.customUrl,
+    giteaAccessToken: connection.token,
+    giteaUsername: connection.username,
+    giteaConnectionRevision: connection.revision,
+    giteaRepositoryScope: connection.repositoryScope,
+  }
+}
 
 function getChangedSettingKeys(current: SettingState, previous: SettingState): string[] {
   const currentRecord = current as unknown as Record<string, unknown>
@@ -476,7 +527,7 @@ function getChangedSettingKeys(current: SettingState, previous: SettingState): s
   return Object.keys(currentRecord).filter((key) => {
     // Primary selection is persisted only by its final-commit action. A stale
     // debounced settings snapshot must never overwrite a newer selection.
-    if (key === 'primaryBackupMethod' || typeof currentRecord[key] === 'function') {
+    if (key === 'primaryBackupMethod' || giteaSettingsViewKeys.has(key) || typeof currentRecord[key] === 'function') {
       return false
     }
 
@@ -565,6 +616,14 @@ export async function flushChangedSyncableSettingsPersist() {
   await settingPersistQueue
 }
 
+// A debounce timer may already have moved the last edit into the write queue.
+// Wait for both before reading the full provider list for an iOS update.
+export async function flushIosModelEdits() {
+  if (supportsNoteGenModels()) return
+  if (pendingSettingPersistKeys.has('aiModelList')) await flushChangedSyncableSettingsPersist()
+  await settingPersistQueue
+}
+
 async function persistChangedSettings(
   state: SettingState,
   changedKeys: string[],
@@ -575,6 +634,10 @@ async function persistChangedSettings(
 
   for (const key of changedKeys) {
     if (key === 'primaryBackupMethod' || key === 'platformSwitchRecovery') continue
+    if (key === 'aiModelList') {
+      await saveAiProviders(store, state.aiModelList)
+      continue
+    }
     await store.set(key, stateRecord[key])
   }
 
@@ -584,6 +647,30 @@ async function persistChangedSettings(
   }
 }
 
+// Apply device restrictions in memory so restoring synced preferences on iOS
+// does not clear the model choices on the user's other devices.
+function applyDeviceModelPolicy(settings: Record<string, unknown>) {
+  if ('imagePreferences' in settings) settings.imagePreferences = normalizeImagePreferences(settings.imagePreferences)
+  if ('imageGenerationSize' in settings) settings.imageGenerationSize = normalizeImageSize(settings.imageGenerationSize)
+  if (supportsNoteGenModels()) return
+  const hiddenIds = new Set<string>()
+  if (Array.isArray(settings.aiModelList)) {
+    const configs: AiConfig[] = settings.aiModelList
+    for (const config of configs.filter(isHiddenIosProvider)) {
+      hiddenIds.add(config.key)
+      for (const model of config.models ?? []) {
+        hiddenIds.add(model.id)
+        hiddenIds.add(`${config.key}-${model.id}`)
+      }
+    }
+    settings.aiModelList = availableAiProviders(configs)
+  }
+  for (const field of ['currentAi', 'primaryModel', 'editorModel', 'placeholderModel', 'completionModel', 'markDescModel',
+    'commitModel', 'embeddingModel', 'rerankingModel', 'imageGenerationModel', 'imageMethodModel', 'audioModel', 'sttModel', 'wikiModel']) {
+    const selected = settings[field]
+    if (isNoteGenModelSelection(selected) || (typeof selected === 'string' && hiddenIds.has(selected))) settings[field] = ''
+  }
+}
 
 const useSettingStore = create<SettingState>((set, get) => ({
   initSettingData: (options) => withSettingsHydration(async () => {
@@ -599,12 +686,13 @@ const useSettingStore = create<SettingState>((set, get) => ({
     }
     await restoreInterruptedPrimaryPlatform(store)
     if (options?.hydrateOnly) {
+      if (!supportsNoteGenModels()) await isMainlandChinaAppStore()
       // Platform switching has already normalized and persisted its snapshot.
       // Do not refill defaults or migrate unrelated preferences during verify.
       const current = get() as unknown as Record<string, unknown>
       const hydrated: Record<string, unknown> = {}
       for (const [key, value] of await store.entries()) {
-        if (key in current && typeof current[key] !== 'function' && key !== 'version') hydrated[key] = value
+        if (key in current && !giteaSettingsViewKeys.has(key) && typeof current[key] !== 'function' && key !== 'version') hydrated[key] = value
       }
       const extension = await store.get<string>('agentSystemPromptExtension')
       if (typeof extension === 'string') hydrated.systemPrompt = extension
@@ -612,7 +700,11 @@ const useSettingStore = create<SettingState>((set, get) => ({
         hydrated.primaryBackupMethod = await store.get('primaryBackupMethod') || get().primaryBackupMethod
         const wasReady = settingAutoSyncReady
         settingAutoSyncReady = false
-        try { set(hydrated as Partial<SettingState>) }
+        try {
+          applyDeviceModelPolicy(hydrated)
+          set(hydrated as Partial<SettingState>)
+          await get().refreshGiteaConnection()
+        }
         finally { settingAutoSyncReady = wasReady }
       })
       initSettingAutoSyncSubscription()
@@ -790,19 +882,27 @@ const useSettingStore = create<SettingState>((set, get) => ({
     }
 
     // 初始化默认的NoteGen模型配置
-    const storedAiModelList = (await store.get('aiModelList') as AiConfig[]) || []
+    if (!supportsNoteGenModels()) await flushIosModelEdits()
+    const savedProviders = await store.get<AiConfig[]>('aiModelList') ?? []
+    const storedAiModelList = savedProviders.map(migrateWnapiProvider)
+    if (storedAiModelList.some((config, index) => config !== savedProviders[index])) {
+      await store.set('aiModelList', storedAiModelList)
+    }
     const existingAiModelList = await isMainlandChinaAppStore()
       ? excludeBuiltInOpenAIProviders(storedAiModelList)
       : storedAiModelList
+    const allowBuiltins = supportsNoteGenModels()
     const hasNoteGenModels = existingAiModelList.some(config => 
       config.key === 'note-gen-free' || 
       noteGenModelKeys.includes(config.key) ||
       config.models?.some(model => noteGenModelKeys.includes(model.id))
     )
     
-    const noteGenDefaultConfig = await loadNoteGenDefaultConfig(noteGenDefaultModels[0])
-    const finalAiModelList = applyNoteGenDefaultConfig(existingAiModelList, noteGenDefaultConfig)
-    if (JSON.stringify(finalAiModelList) !== JSON.stringify(existingAiModelList)) {
+    // iOS keeps manual selections but never assigns a model automatically.
+    const finalAiModelList = allowBuiltins
+      ? applyNoteGenDefaultConfig(existingAiModelList, await loadNoteGenDefaultConfig(noteGenDefaultModels[0]))
+      : []
+    if (allowBuiltins && JSON.stringify(finalAiModelList) !== JSON.stringify(existingAiModelList)) {
       await store.set('aiModelList', finalAiModelList)
       set({ aiModelList: finalAiModelList })
     }
@@ -841,57 +941,10 @@ const useSettingStore = create<SettingState>((set, get) => ({
       }
     }
 
-    // 检查是否设置了TTS模型，如果没有且存在note-gen-tts，则设置为默认TTS模型
-    const currentAudioModel = await store.get('audioModel') as string
-    const hasNoteGenTTS = finalAiModelList.some(config => 
-      config.models?.some(model => model.modelType === 'tts') || config.modelType === 'tts'
-    )
-    
-    if (!currentAudioModel && hasNoteGenTTS) {
-      // 查找第一个可用的TTS模型
-      for (const config of finalAiModelList) {
-        if (config.models && config.models.length > 0) {
-          const ttsModel = config.models.find(model => model.modelType === 'tts')
-          if (ttsModel) {
-            await store.set('audioModel', `${config.key}-${ttsModel.id}`)
-            set({ audioModel: `${config.key}-${ttsModel.id}` })
-            break
-          }
-        } else if (config.modelType === 'tts') {
-          await store.set('audioModel', config.key)
-          set({ audioModel: config.key })
-          break
-        }
-      }
-    }
-
-    // 检查是否设置了STT模型，如果没有且存在note-gen-stt，则设置为默认STT模型
-    const currentSttModel = await store.get('sttModel') as string
-    const hasNoteGenSTT = finalAiModelList.some(config => 
-      config.models?.some(model => model.modelType === 'stt') || config.modelType === 'stt'
-    )
-    
-    if (!currentSttModel && hasNoteGenSTT) {
-      // 查找第一个可用的STT模型
-      for (const config of finalAiModelList) {
-        if (config.models && config.models.length > 0) {
-          const sttModel = config.models.find(model => model.modelType === 'stt')
-          if (sttModel) {
-            await store.set('sttModel', `${config.key}-${sttModel.id}`)
-            set({ sttModel: `${config.key}-${sttModel.id}` })
-            break
-          }
-        } else if (config.modelType === 'stt') {
-          await store.set('sttModel', config.key)
-          set({ sttModel: config.key })
-          break
-        }
-      }
-    }
-
     const currentTextToSpeechMode = await store.get('textToSpeechMode')
     set({ textToSpeechMode: normalizeSpeechMode(currentTextToSpeechMode) })
 
+    set({ dictationMode: normalizeDictationMode(await store.get('dictationMode')) })
     const currentSpeechToTextMode = await store.get('speechToTextMode')
     set({ speechToTextMode: normalizeSpeechMode(currentSpeechToTextMode) })
 
@@ -902,7 +955,7 @@ const useSettingStore = create<SettingState>((set, get) => ({
       { storeKey: 'commitModel', modelType: 'chat' }
     ]
 
-    for (const { storeKey, modelType } of modelTypes) {
+    for (const { storeKey, modelType } of allowBuiltins ? modelTypes : []) {
       const currentModel = await store.get(storeKey) as string
       if (!currentModel) {
         // 查找第一个可用的聊天模型作为默认值
@@ -933,7 +986,7 @@ const useSettingStore = create<SettingState>((set, get) => ({
     // Migrate previous built-in chat choices to the single NoteGen chat entry.
     for (const field of ['primaryModel', 'editorModel', 'placeholderModel', 'imageMethodModel', 'completionModel', 'markDescModel', 'commitModel']) {
       const selected = await store.get<string>(field)
-      if (selected && (selected.startsWith('note-gen-limited') || selected.startsWith('note-gen-free-note-gen-limited') || selected === 'note-gen-free-chat' || selected === 'note-gen-free-note-gen-free-chat' || selected === 'note-gen-vlm' || selected === 'note-gen-free-note-gen-vlm')) {
+      if (allowBuiltins && selected && (selected.startsWith('note-gen-limited') || selected.startsWith('note-gen-free-note-gen-limited') || selected === 'note-gen-free-chat' || selected === 'note-gen-free-note-gen-free-chat' || selected === 'note-gen-vlm' || selected === 'note-gen-free-note-gen-vlm')) {
         await store.set(field, 'note-gen-chat')
         set({ [field]: 'note-gen-chat' })
       }
@@ -953,18 +1006,23 @@ const useSettingStore = create<SettingState>((set, get) => ({
     hydratedSettings.systemPrompt = promptExtension
 
     await Promise.all(Object.entries(get()).map(async ([key, value]) => {
-      if (key === 'systemPrompt') return
+      if (key === 'systemPrompt' || giteaSettingsViewKeys.has(key)) return
       const res = await store.get(key)
 
       if (typeof value === 'function') return
       if (res !== undefined && key !== 'version') {
-        if (key === 'aiModelList' && hasNoteGenModels) {
-          // 如果已经有NoteGen模型，使用存储的配置
-          hydratedSettings[key] = res as AiConfig[]
+        if (key === 'aiModelList' && (!allowBuiltins || hasNoteGenModels)) {
+          hydratedSettings[key] = res
         } else if (key === 'recordToolbarConfig') {
           // 确保包含所有工具，如果缺少新工具则自动添加
-          const storedConfig = res as RecordToolbarItem[]
-          const defaultConfig = value as RecordToolbarItem[]
+          let storedConfig: ReturnType<typeof normalizeRecordToolbarOrder>
+          try {
+            storedConfig = normalizeRecordToolbarOrder(res)
+          } catch {
+            // Keep unreadable preferences on disk for recovery.
+            return
+          }
+          const defaultConfig = useSettingStore.getInitialState().recordToolbarConfig
 
           // 检查是否有缺失的工具
           const missingTools = defaultConfig.filter(
@@ -983,7 +1041,7 @@ const useSettingStore = create<SettingState>((set, get) => ({
             await store.set(key, mergedConfig)
             hydratedSettings[key] = mergedConfig
           } else {
-            hydratedSettings[key] = res as RecordToolbarItem[]
+            hydratedSettings[key] = storedConfig
           }
         } else if (key === 'customCss') {
           hydratedSettings[key] = typeof res === 'string' ? res : ''
@@ -996,6 +1054,7 @@ const useSettingStore = create<SettingState>((set, get) => ({
     }))
     await store.save()
 
+    applyDeviceModelPolicy(hydratedSettings)
     const workspacePath = typeof hydratedSettings.workspacePath === 'string'
       ? hydratedSettings.workspacePath
       : get().workspacePath
@@ -1010,6 +1069,7 @@ const useSettingStore = create<SettingState>((set, get) => ({
         gitlabCustomSyncRepo: workspaceRepos.gitlab || '',
         giteaCustomSyncRepo: workspaceRepos.gitea || '',
       } as Partial<SettingState>)
+      await get().refreshGiteaConnection()
     })
 
     initSettingAutoSyncSubscription()
@@ -1069,10 +1129,29 @@ const useSettingStore = create<SettingState>((set, get) => ({
   setCurrentAi: (currentAi) => set({ currentAi }),
 
   aiModelList: [],
-  setAiModelList: (aiModelList) => set({ aiModelList }),
+  setAiModelList: (aiModelList) => set({ aiModelList: availableAiProviders(aiModelList) }),
 
   primaryModel: '',
   setPrimaryModel: (primaryModel) => set({ primaryModel }),
+
+  imagePreferences: defaultImagePreferences,
+  setImagePreferences: patch => set(state => ({
+    imagePreferences: normalizeImagePreferences({ ...state.imagePreferences, ...patch }),
+  })),
+  imageGenerationModel: '',
+  setImageGenerationModel: async (imageGenerationModel) => {
+    set({ imageGenerationModel })
+    const store = await Store.load('store.json')
+    await store.set('imageGenerationModel', imageGenerationModel)
+    await store.save()
+  },
+  imageGenerationSize: 'auto',
+  setImageGenerationSize: async (imageGenerationSize) => {
+    set({ imageGenerationSize })
+    const store = await Store.load('store.json')
+    await store.set('imageGenerationSize', imageGenerationSize)
+    await store.save()
+  },
 
   editorModel: '',
   setEditorModel: async (editorModel) => {
@@ -1157,6 +1236,30 @@ const useSettingStore = create<SettingState>((set, get) => ({
     const store = await Store.load('store.json')
     await store.set('textToSpeechMode', normalizedMode)
     set({ textToSpeechMode: normalizedMode })
+  },
+
+  autoLinkOpenContent: true,
+  setAutoLinkOpenContent: async (enabled) => {
+    set({ autoLinkOpenContent: enabled })
+    const store = await Store.load('store.json')
+    await store.set('autoLinkOpenContent', enabled)
+    await store.save()
+  },
+
+  autoConversationTitle: true,
+  setAutoConversationTitle: async (enabled) => {
+    const store = await Store.load('store.json')
+    await store.set('autoConversationTitle', enabled)
+    await store.save()
+    set({ autoConversationTitle: enabled })
+  },
+
+  dictationMode: 'auto',
+  setDictationMode: async (mode) => {
+    const dictationMode = normalizeDictationMode(mode)
+    const store = await Store.load('store.json')
+    await store.set('dictationMode', dictationMode)
+    set({ dictationMode })
   },
 
   speechToTextMode: 'auto',
@@ -1384,6 +1487,7 @@ const useSettingStore = create<SettingState>((set, get) => ({
         await store.set('openTabs', [])
         await store.set('activeTabId', '')
         await store.set('activeFilePath', '')
+        await store.save()
         set({
           workspacePath: path,
           githubCustomSyncRepo: workspaceRepos.github || '',
@@ -1499,23 +1603,34 @@ const useSettingStore = create<SettingState>((set, get) => ({
   // Gitea 相关实现
   giteaInstanceType: GiteaInstanceType.OFFICIAL,
   setGiteaInstanceType: async (instanceType: GiteaInstanceType) => {
-    const store = await Store.load('store.json')
-    await store.set('giteaInstanceType', instanceType)
-    await store.save()
-    set({ giteaInstanceType: instanceType })
+    await setGiteaEndpoint({ instanceType }).finally(get().refreshGiteaConnection)
   },
 
   giteaCustomUrl: '',
   setGiteaCustomUrl: async (customUrl: string) => {
-    const store = await Store.load('store.json')
-    await store.set('giteaCustomUrl', customUrl)
-    await store.save()
-    set({ giteaCustomUrl: customUrl })
+    await setGiteaEndpoint({ customUrl }).finally(get().refreshGiteaConnection)
   },
 
   giteaAccessToken: '',
-  setGiteaAccessToken: (giteaAccessToken: string) => {
-    set({ giteaAccessToken })
+  setGiteaAccessToken: async (token, endpoint, repositoryScope) => {
+    await setGiteaToken(token, endpoint, repositoryScope).finally(get().refreshGiteaConnection)
+  },
+  giteaConnectionRevision: '',
+  giteaRepositoryScope: '',
+  refreshGiteaConnection: async () => {
+    const workspacePath = get().workspacePath
+    const connection = await getGiteaConnection()
+    const repos = await getWorkspaceSyncRepos(workspacePath)
+    const current = await getGiteaConnection()
+    if (connection.revision !== current.revision || connection.repositoryScope !== current.repositoryScope
+      || workspacePath !== get().workspacePath) return
+    if (current.revision !== get().giteaConnectionRevision) {
+      const sync = useSyncStore.getState()
+      sync.setGiteaUserInfo(undefined)
+      sync.setGiteaSyncRepoInfo(undefined)
+      sync.setGiteaSyncRepoState(SyncStateEnum.fail)
+    }
+    set({ ...giteaSettingsView(current), giteaCustomSyncRepo: repos.gitea || '' })
   },
 
   giteaAutoSync: 'disabled',
@@ -1527,17 +1642,11 @@ const useSettingStore = create<SettingState>((set, get) => ({
   },
 
   giteaUsername: '',
-  setGiteaUsername: async (giteaUsername: string) => {
-    const store = await Store.load('store.json')
-    await store.set('giteaUsername', giteaUsername)
-    await store.save()
-    set({ giteaUsername })
-  },
 
   giteaCustomSyncRepo: '',
   setGiteaCustomSyncRepo: async (repo: string, workspacePath = get().workspacePath) => {
     await setWorkspaceSyncRepo('gitea', repo, workspacePath)
-    if (workspacePath === get().workspacePath) set({ giteaCustomSyncRepo: repo })
+    if (workspacePath === get().workspacePath) await get().refreshGiteaConnection()
   },
 
   // 默认使用 GitHub 作为主要备份方式
@@ -1548,6 +1657,7 @@ const useSettingStore = create<SettingState>((set, get) => ({
   },
   commitVerifiedPrimaryBackupMethod: async (method: 'local' | 'github' | 'gitee' | 'gitlab' | 'gitea' | 's3' | 'webdav' | 'cloudFolder' | 'selfHosted', onProgress?: (step: 'preparing' | 'saving' | 'starting' | 'reconciling') => void, strategy: InitialDataSyncStrategy = 'auto', reconcile?: () => Promise<void | { selfHostedRuntimeReady: true }>, assertActive?: () => void) => {
     assertActive?.()
+    if (method === 'selfHosted' && !supportsSelfHostedSync()) throw new Error('SELF_HOSTED_SYNC_UNAVAILABLE')
     const pendingRecovery = await (await Store.load('store.json')).get<PlatformSwitchRecovery>('platformSwitchRecovery')
     if (pendingRecovery && (pendingRecovery.commitPlatform ?? pendingRecovery.platform) !== method) throw syncStaleError({ stage: 'verify', path: 'platformSwitchRecovery / commitPlatform', check: 'configuration' })
     if (method === get().primaryBackupMethod && !reconcile && (pendingRecovery?.commitPlatform ?? pendingRecovery?.platform) !== method) return
@@ -1922,6 +2032,14 @@ const useSettingStore = create<SettingState>((set, get) => ({
     const store = await Store.load('store.json')
     await store.set('recordCompletionBehavior', recordCompletionBehavior)
     await store.save()
+  },
+
+  ...defaultEditorToggles,
+  setEditorToggle: async (key, enabled) => {
+    const store = await Store.load('store.json')
+    await store.set(key, enabled)
+    await store.save()
+    set({ [key]: enabled })
   },
 
   // 保留旧偏好键，移动端默认显示统计。

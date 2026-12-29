@@ -1,6 +1,5 @@
 'use client'
 
-import useSettingStore from '@/stores/setting'
 import {
   type DragEvent,
   useCallback,
@@ -35,20 +34,23 @@ function isMacOS() {
 
 export default function ChatPreview({ text, streaming = false, containerClassName, artifacts, interactive = true, onDisplayComplete }: ChatPreviewProps) {
   const t = useTranslations('record.chat.messageControl')
-  const { contentTextScale } = useSettingStore()
   const streamdownTranslations = useMemo(() => ({
     copied: t('copied'),
     copyCode: t('copy'),
   }), [t])
-  const [displayedText, setDisplayedText] = useState('')
+  // Render existing history on the first frame. Only smooth incoming deltas.
+  const [displayedText, setDisplayedText] = useState(text)
   const animationRef = useRef<number | null>(null)
-  const displayedTextRef = useRef('')
-  const targetTextRef = useRef('')
+  const displayedTextRef = useRef(text)
+  const targetTextRef = useRef(text)
   const carryCharsRef = useRef(0)
   const lastFrameTimeRef = useRef<number | null>(null)
   const lastRenderTimeRef = useRef(0)
   const streamingRef = useRef(streaming)
-  const hasStreamedRef = useRef(streaming)
+  // Keep the streaming renderer active while the final buffered characters drain.
+  const [hasStreamed, setHasStreamed] = useState(streaming)
+  const animating = streaming || (hasStreamed && displayedText.length < text.length)
+  if (hasStreamed !== animating) setHasStreamed(animating)
 
   const renderDisplayedText = useCallback((nextText: string) => {
     displayedTextRef.current = nextText
@@ -65,7 +67,7 @@ export default function ChatPreview({ text, streaming = false, containerClassNam
     carryCharsRef.current = 0
   }, [])
 
-  const tickStreaming = useCallback((frameTime: number) => {
+  const tickStreaming = useCallback(function tickStreaming(frameTime: number) {
     if (frameTime - lastRenderTimeRef.current < MIN_RENDER_INTERVAL_MS) {
       animationRef.current = requestAnimationFrame(tickStreaming)
       return
@@ -100,9 +102,6 @@ export default function ChatPreview({ text, streaming = false, containerClassNam
       animationRef.current = null
       lastFrameTimeRef.current = null
       carryCharsRef.current = 0
-      if (!streamingRef.current && next.displayedLength >= targetTextRef.current.length) {
-        hasStreamedRef.current = false
-      }
       return
     }
 
@@ -119,19 +118,15 @@ export default function ChatPreview({ text, streaming = false, containerClassNam
 
   useEffect(() => {
     streamingRef.current = streaming
-    if (streaming) {
-      hasStreamedRef.current = true
-    }
 
     if (!streaming) {
       targetTextRef.current = text
 
-      if (hasStreamedRef.current && text.length > displayedTextRef.current.length) {
+      if (animating) {
         ensureStreamingAnimation()
       } else {
         stopAnimation()
         renderDisplayedText(text)
-        hasStreamedRef.current = false
       }
       return
     }
@@ -152,7 +147,7 @@ export default function ChatPreview({ text, streaming = false, containerClassNam
     }
 
     ensureStreamingAnimation()
-  }, [text, streaming, ensureStreamingAnimation, renderDisplayedText, stopAnimation])
+  }, [text, streaming, animating, ensureStreamingAnimation, renderDisplayedText, stopAnimation])
 
   useEffect(() => {
     return () => {
@@ -205,15 +200,15 @@ export default function ChatPreview({ text, streaming = false, containerClassNam
   }
 
   return (
-    <div className={cn('flex-1 max-w-[calc(100vw-30px)] md:max-w-[calc(100vw-440px)]', containerClassName)}>
+    <div data-chat-preview="" className={cn('flex-1 max-w-[calc(100vw-30px)] md:max-w-[calc(100vw-440px)]', containerClassName)}>
       <div
         className="w-full select-text"
         onDragStart={handleDragStart}
-        style={{ fontSize: `${(16 * contentTextScale) / 100}px` }}
+        style={{ fontSize: 'var(--chat-body-size, 16px)' }}
       >
         <StreamdownRenderer
           markdown={displayedText}
-          streaming={streaming || (hasStreamedRef.current && displayedText.length < text.length)}
+          streaming={animating}
           translations={streamdownTranslations}
           artifacts={artifacts}
           interactive={interactive}

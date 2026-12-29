@@ -2,9 +2,10 @@ import { BaseDirectory } from '@tauri-apps/plugin-fs'
 import { appDataDir, join } from '@tauri-apps/api/path'
 import { Store } from '@tauri-apps/plugin-store'
 import { resolveManagedWorkspacePath } from '@/lib/managed-workspace'
+import { normalizePathSeparators, normalizeRelativePath } from '@/lib/path'
 
 function normalizeFsPath(path: string): string {
-  return path.trim().replace(/\\/g, '/').replace(/\/+/g, '/')
+  return normalizePathSeparators(path.trim()).replace(/\/+/g, '/')
 }
 
 function isWindowsLikePath(path: string): boolean {
@@ -60,22 +61,27 @@ export async function getWorkspacePath(): Promise<{ path: string, isCustom: bool
 /**
  * 获取文件的完整路径选项
  * @param relativePath 相对于工作区的路径
+ * @param root 同一批文件可复用已解析的工作区
  * @returns 包含文件路径和baseDir的选项
  */
-export async function getFilePathOptions(relativePath: string): Promise<{ path: string, baseDir?: BaseDirectory }> {
+export async function getFilePathOptions(
+  relativePath: string,
+  root?: Awaited<ReturnType<typeof getWorkspacePath>>,
+): Promise<{ path: string, baseDir?: BaseDirectory }> {
   if (isAbsoluteFsPath(relativePath)) {
     return { path: relativePath }
   }
 
-  const workspace = await getWorkspacePath()
+  const normalizedRelativePath = normalizeRelativePath(relativePath)
+  const workspace = root ?? await getWorkspacePath()
 
   if (workspace.isCustom) {
     // 对于自定义工作区，返回绝对路径，不设置baseDir
-    const fullPath = await join(workspace.path, relativePath)
+    const fullPath = await join(workspace.path, normalizedRelativePath)
     return { path: fullPath }
   } else {
     // 对于默认工作区，使用AppData作为baseDir
-    const resolvedPath = `article/${relativePath}`
+    const resolvedPath = `article/${normalizedRelativePath}`
     return {
       path: resolvedPath,
       baseDir: BaseDirectory.AppData
@@ -145,12 +151,13 @@ export async function getGenericPathOptions(path: string, prefix?: string): Prom
 export async function toWorkspaceRelativePath(path: string): Promise<string> {
   const workspace = await getWorkspacePath()
   
-  const defaultDirRegex = /^(article[\\\/])/
-  // 如果是默认工作区，移除"article/"前缀
-  if (!workspace.isCustom && defaultDirRegex.test(path)) {
-    return path.replace(defaultDirRegex, '')
+  if (!workspace.isCustom) {
+    const localPath = normalizePathSeparators(path)
+    return localPath.startsWith('article/')
+      ? normalizeRelativePath(localPath.slice('article/'.length))
+      : normalizeRelativePath(path)
   }
-  
+
   // 如果是自定义工作区，移除工作区路径前缀
   const normalizedPath = normalizeFsPath(path)
   const normalizedWorkspacePath = normalizeFsPath(workspace.path).replace(/\/$/, '')
@@ -158,18 +165,17 @@ export async function toWorkspaceRelativePath(path: string): Promise<string> {
   const compareWorkspacePath = isWindowsLikePath(normalizedWorkspacePath)
     ? normalizedWorkspacePath.toLowerCase()
     : normalizedWorkspacePath
-  if (workspace.isCustom && (
+  if (
     comparePath === compareWorkspacePath ||
     comparePath.startsWith(`${compareWorkspacePath}/`)
-  )) {
+  ) {
     // 确保路径分隔符处理正确
     const relativePath = normalizedPath.substring(normalizedWorkspacePath.length)
     // 移除开头的斜杠（如果有）
     return relativePath.startsWith('/') ? relativePath.substring(1) : relativePath
   }
   
-  // 如果路径已经是相对路径，直接返回
-  return path
+  return normalizeRelativePath(path)
 }
 
 /**

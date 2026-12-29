@@ -33,7 +33,7 @@ export function getWebDAVPathMoveIdentity(config: WebDAVConfig): string {
 export function getS3PathMoveIdentity(config: S3Config): string {
   return JSON.stringify([
     endpointIdentity(config.endpoint || `https://s3.${config.region}.amazonaws.com`),
-    config.region, config.bucket, config.pathPrefix.trim().replace(/^\/+|\/+$/g, ''), config.accessKeyId,
+    config.region, config.bucket, (config.pathPrefix || '').trim().replace(/^\/+|\/+$/g, ''), config.accessKeyId,
   ])
 }
 
@@ -46,9 +46,9 @@ export function getCloudFolderPathMoveIdentity(config: CloudFolderConfig): strin
 
 /** Folder/iCloud workspaces already use the actual OS-managed sync directory.
  * All remote/cache-backed providers use the same durable rename queue. */
-export async function getPathMoveConfiguration(): Promise<PathMoveConfiguration | null> {
+export async function getPathMoveConfiguration(target?: SyncPlatform): Promise<PathMoveConfiguration | null> {
   const store = await Store.load('store.json')
-  const provider = await store.get<SyncPlatform>('primaryBackupMethod') || 'github'
+  const provider = target || await store.get<SyncPlatform>('primaryBackupMethod') || 'github'
   if (provider === 'local') return null
   if (provider === 'github') {
     const owner = await store.get<string>('githubUsername')

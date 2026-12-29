@@ -1,13 +1,14 @@
+import { noteSyncQuota, syncHttpError } from './sync-http-error'
+import { getGitUploadCommitMessage, getWikiPathCommitMessage } from './commit-message'
 import { withGitRepoWriteLock } from './git-repo-write-lock'
 import { assertConditionalResponse, type RemoteWriteCondition } from './write-condition'
-import { fetchRemoteRead, recoverRemoteRead, recoverRemoteMutation } from './remote-mutation-recovery'
+import { fetchRemoteRead, recoverRemoteMutation } from './remote-mutation-recovery'
 import { gitBlobVersion } from './remote-content-cache'
 import { syncStaleError } from './sync-stale-error'
 import { toast } from '@/hooks/use-toast';
 import { Store } from '@tauri-apps/plugin-store';
 import { v4 as uuid } from 'uuid';
 import { fetch, Proxy } from '@tauri-apps/plugin-http';
-import { fetch as encodeFetch } from './encode-fetch'
 import { buildRemoteLogicalPath, debugSyncPath, encodeRemoteFileContent, decodeBase64ToBytes } from './remote-file'
 import { 
   GitlabInstanceType, 
@@ -19,7 +20,7 @@ import {
   GitlabResponse,
   GitlabRepositoryFile
 } from './gitlab.types';
-import { parseDirectoryEntries, readDirectoryResponse, remoteRecord, type RemoteDirectoryEntry } from './directory-listing'
+import { readLatestGitCommit, type CommitHint, parseDirectoryEntries, readDirectoryResponse, remoteRecord, type RemoteDirectoryEntry } from './directory-listing'
 
 // 获取 Gitlab 实例的 API 基础 URL 
 
@@ -118,11 +119,9 @@ async function readGitlabMutationFile(
   baseUrl: string, projectId: string, path: string, branch: string, headers: HeadersInit, proxy?: Proxy, allowEmptyProject = false,
 ): Promise<GitlabMutationFile | null> {
   const projectUrl = `${baseUrl}/projects/${encodeURIComponent(projectId)}`
-  // GitLab includes UTF-8 file names in metadata headers; keep the header-safe
-  // transport while recreating its mutable native options on every read retry.
-  const metadata = await recoverRemoteRead(() => encodeFetch(
+  const metadata = await fetchRemoteRead(
     `${projectUrl}/repository/files/${encodeURIComponent(path)}?ref=${encodeURIComponent(branch)}`,
-    { method: 'HEAD', headers: new Headers(headers), proxy, connectTimeout: 10_000, maxRedirections: 0 }))
+    { method: 'HEAD', headers, proxy })
   if (metadata.status === 404) {
     // A missing file is trustworthy only while the captured branch remains readable.
     const branchResponse = await fetchRemoteRead(`${projectUrl}/repository/branches/${encodeURIComponent(branch)}`,
@@ -138,7 +137,7 @@ async function readGitlabMutationFile(
     if (typeof head.id !== 'string' || !/^[a-f0-9]{40,64}$/i.test(head.id)) throw new Error('Invalid GitLab branch version')
     return null
   }
-  if (!metadata.ok) throw new Error(`GitLab metadata request failed: HTTP ${metadata.status}`)
+  if (!metadata.ok) throw syncHttpError(metadata, `GitLab metadata request failed`)
   const sha = metadata.headers.get('x-gitlab-blob-id')
   const lastCommitId = metadata.headers.get('x-gitlab-last-commit-id')
   if (!sha || !lastCommitId || !/^[a-f0-9]{40,64}$/i.test(sha) || !/^[a-f0-9]{40,64}$/i.test(lastCommitId)) {
@@ -224,7 +223,8 @@ export async function uploadFile({
       const desiredVersion = await gitBlobVersion(decodeBase64ToBytes(base64Content), expected?.sha.length)
       // Keep the first observed file commit for every attempt, including an
       // existing target discovered by a create request.
-      const body = JSON.stringify({ branch, commit_message: message || `Upload ${filename || id}`,
+      const commitMessage = getGitUploadCommitMessage(targetPath, file, message || `Upload ${filename || id}`)
+      const body = JSON.stringify({ branch, commit_message: commitMessage,
         actions: [{ action: expected ? 'update' : 'create', file_path: targetPath,
           content: base64Content, encoding: 'base64',
           ...(expected ? { last_commit_id: expected.lastCommitId } : {}) }] })
@@ -244,6 +244,19 @@ export async function uploadFile({
     });
     throw error;
   }
+}
+
+export async function getLatestCommit(repo: string, previous?: CommitHint) {
+  const project = await (await Store.load('store.json')).get<string>(`gitlab_${repo}_project_id`)
+  if (!project) return null
+  const branch = await getDefaultBranch(repo)
+  const url = `${await getGitlabApiBaseUrl()}/projects/${encodeURIComponent(project)}/repository/commits?per_page=1&ref_name=${encodeURIComponent(branch)}`
+  const headers = new Headers(await getCommonHeaders())
+  const proxy = await getProxyConfig()
+  return readLatestGitCommit('gitlab', conditional => {
+    for (const [name, value] of Object.entries(conditional)) headers.set(name, value)
+    return fetch(url, { method: 'GET', headers, proxy, maxRedirections: 0 })
+  }, previous)
 }
 
 /**
@@ -266,6 +279,7 @@ export async function getDirectoryFiles({ path, repo }: { path: string; repo: st
     const response = await fetch(`${baseUrl}/projects/${projectId}/repository/tree?${params}`, {
       method: 'GET', headers, proxy,
     })
+    noteSyncQuota(response, 'gitlab')
     if (response.status === 404 && !path && page === 1) {
       const project = await readDirectoryResponse(await fetch(`${baseUrl}/projects/${projectId}`, { method: 'GET', headers, proxy }))
       if (project && typeof project === 'object' && 'empty_repo' in project && project.empty_repo === true) return []
@@ -320,6 +334,10 @@ export async function getFiles({ path, repo }: { path: string; repo: string }) {
         proxy
       });
 
+      noteSyncQuota(fileResponse, 'gitlab')
+      if (fileResponse.status === 429 || (!fileResponse.ok && fileResponse.headers.has('retry-after'))) {
+        throw Object.assign(syncHttpError(fileResponse, 'GitLab file request failed'), { status: fileResponse.status })
+      }
       if (fileResponse.status >= 200 && fileResponse.status < 300) {
         const fileData = await fileResponse.json();
         // 返回单个文件对象，包含 sha (使用 blob_id 作为 sha)
@@ -330,7 +348,8 @@ export async function getFiles({ path, repo }: { path: string; repo: string }) {
           size: fileData.size,
         };
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && 'status' in error) throw error
       // 如果获取单个文件失败，继续尝试获取目录列表
     }
 
@@ -343,6 +362,7 @@ export async function getFiles({ path, repo }: { path: string; repo: string }) {
       proxy
     });
 
+    noteSyncQuota(response, 'gitlab')
     if (response.status >= 200 && response.status < 300) {
       const data = await response.json() as GitlabRepositoryFile[];
       return data.map(item => {
@@ -399,7 +419,8 @@ export async function deleteFile({ path, sha, repo, beforeWrite }: { path: strin
       if (!expected) return true
       if (sha && expected.sha !== sha.toLowerCase()) throw new Error('SYNC_SWITCH_STALE')
       const url = `${baseUrl}/projects/${encodeURIComponent(projectId)}/repository/files/${encodeURIComponent(path)}`
-      const body = JSON.stringify({ branch, commit_message: `Delete ${path}`, last_commit_id: expected.lastCommitId })
+      const message = await getWikiPathCommitMessage(path, { platform: 'gitlab', repo, sha: expected.sha }) ?? `Delete ${path}`
+      const body = JSON.stringify({ branch, commit_message: message, last_commit_id: expected.lastCommitId })
       const response = await recoverRemoteMutation({ beforeWrite,
         send: () => fetch(url, { method: 'DELETE', headers: new Headers(headers), body, proxy }),
         reconcile: () => reconcileGitlabMutation(baseUrl, projectId, path, branch, headers, proxy, expected),
@@ -477,25 +498,27 @@ export async function getFileContent({ path, ref, repo }: { path: string; ref?: 
     // 使用 Gitlab API 获取特定 commit 的文件内容
     const url = `${baseUrl}/projects/${projectId}/repository/files/${encodeURIComponent(path)}/raw?ref=${encodeURIComponent(branch)}`;
 
-    const response = await encodeFetch(url, {
+    const response = await fetch(url, {
       method: 'GET',
       headers,
       proxy
     });
 
+    noteSyncQuota(response, 'gitlab')
     if (response.status >= 200 && response.status < 300) {
       const content = new Uint8Array(await response.arrayBuffer());
       // 将原始字节转换为 Base64，同时支持文本和二进制文件。
       const base64Content = encodeRemoteFileContent(content);
       return {
         content: base64Content,
+        sha: response.headers.get('x-gitlab-blob-id') || undefined,
         encoding: 'base64'
       };
     }
 
     if (response.status === 404) return null
 
-    throw new Error(`gitlab / ${path}: HTTP ${response.status}`)
+    throw syncHttpError(response, `gitlab / ${path}`)
 
   } catch (error) {
     throw error
@@ -506,7 +529,7 @@ export async function getFileContent({ path, ref, repo }: { path: string; ref?: 
  * 获取 Gitlab 用户信息
  * @param token 可选的访问令牌
  */
-export async function getUserInfo(token?: string): Promise<GitlabUserInfo> {
+export async function getUserInfo(token?: string, { accountCheck = false } = {}): Promise<GitlabUserInfo> {
   try {
     const store = await Store.load('store.json');
     const accessToken = token || await store.get<string>('gitlabAccessToken');
@@ -538,6 +561,7 @@ export async function getUserInfo(token?: string): Promise<GitlabUserInfo> {
       return userInfo;
     }
 
+    if (accountCheck) throw syncHttpError(response, 'GitLab user request failed')
     const errorData = await response.json();
     throw {
       status: response.status,
@@ -545,6 +569,7 @@ export async function getUserInfo(token?: string): Promise<GitlabUserInfo> {
     } as GitlabError;
 
   } catch (error) {
+    if (accountCheck) throw error
     toast({
       title: '获取用户信息失败',
       description: (error as GitlabError).message || '获取用户信息时发生错误',
@@ -700,7 +725,11 @@ export async function mutateFileConditionally(path: string, repo: string, condit
       throw new Error('SYNC_SWITCH_STALE')
     }
     const desiredVersion = content ? await gitBlobVersion(content, expected?.sha.length) : undefined
-    const body = JSON.stringify({ branch, commit_message: `Sync: ${path}`, last_commit_id: expected?.lastCommitId,
+    const fallback = `Sync: ${path}`
+    const message = content
+      ? getGitUploadCommitMessage(path, content, fallback)
+      : await getWikiPathCommitMessage(path, expected ? { platform: 'gitlab', repo, sha: expected.sha } : undefined) ?? fallback
+    const body = JSON.stringify({ branch, commit_message: message, last_commit_id: expected?.lastCommitId,
       ...(content ? { content: encodeRemoteFileContent(content), encoding: 'base64' } : {}) })
     const response = await recoverRemoteMutation({ beforeWrite,
       send: () => fetch(url, {

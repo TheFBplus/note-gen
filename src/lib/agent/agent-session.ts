@@ -1,4 +1,4 @@
-import type { AgentSteeringPayload } from './types'
+import type { AgentRunStatus, AgentSteeringPayload } from './types'
 import { PendingMessageQueue } from './pending-message-queue'
 
 export type AgentStreamingBehavior = 'steer' | 'followUp'
@@ -51,6 +51,12 @@ interface FollowUpRequest<TRequest> {
  * and context preparation.
  */
 export class AgentSessionController<TRequest> {
+  // A draft acquires its persistent identity before the first message is published.
+  conversationId?: number
+  automatic = false
+  scheduled = false
+  quietCompletion = false
+  status: AgentRunStatus = 'idle'
   private driver: AgentSessionDriver<TRequest> | null = null
   private readonly followUpQueue = new PendingMessageQueue<FollowUpRequest<TRequest>>('one-at-a-time')
   private readonly steeringRequests = new Map<number, SteeringRequest<TRequest>>()
@@ -63,7 +69,6 @@ export class AgentSessionController<TRequest> {
   private stopRequested = false
   private generation = 0
   private steeringSequence = 0
-  private pendingMessageSequence = 0
 
   configure(driver: AgentSessionDriver<TRequest>) {
     this.driver = driver
@@ -82,6 +87,10 @@ export class AgentSessionController<TRequest> {
     return this.streaming
   }
 
+  get isStopRequested() {
+    return this.stopRequested
+  }
+
   get pendingMessages(): AgentPendingMessage<TRequest>[] {
     const steering = [...this.steeringRequests.values()].map(item => ({
       id: item.id,
@@ -97,6 +106,7 @@ export class AgentSessionController<TRequest> {
   }
 
   steerPendingMessage(id: string) {
+    if (this.scheduled) return false
     const followUp = this.followUpQueue.remove(item => item.id === id)
     if (!followUp) return false
     this.queueSteering(followUp.request, followUp.id)
@@ -154,7 +164,7 @@ export class AgentSessionController<TRequest> {
         throw new Error('Agent is already processing. Specify steer or followUp to queue the message.')
       }
 
-      if (options.streamingBehavior === 'followUp') {
+      if (this.scheduled || options.streamingBehavior === 'followUp') {
         this.enqueueFollowUp(request)
       } else {
         this.queueSteering(request)
@@ -287,8 +297,7 @@ export class AgentSessionController<TRequest> {
   }
 
   private createPendingMessageId() {
-    this.pendingMessageSequence += 1
-    return `pending-${this.pendingMessageSequence}`
+    return `pending-${crypto.randomUUID()}`
   }
 
   private getQueueCounts() {

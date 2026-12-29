@@ -79,7 +79,7 @@ function requiredInteger(input: Input, key: string): number {
   return value
 }
 
-async function workspaceKey(): Promise<string> {
+export async function workspaceKey(): Promise<string> {
   const workspace = await getWorkspacePath()
   return workspace.isCustom
     ? `custom:${workspace.path.replace(/\\/g, '/').replace(/\/+$/, '')}`
@@ -220,8 +220,7 @@ function serializeNote(snapshot: NoteSnapshot): Record<string, unknown> {
   return { ...snapshot }
 }
 
-async function updateWithRevision(input: Input, contentBuilder: (current: string) => string) {
-  const workspace = await workspaceKey()
+async function updateWithRevision(workspace: string, input: Input, contentBuilder: (current: string) => string) {
   const filePath = await safeMarkdownPath(requiredString(input, 'filePath'))
   const expectedRevision = requiredString(input, 'expectedRevision')
   return withFileWrite(filePath, async () => {
@@ -265,10 +264,30 @@ function buildDocumentMap(content: string) {
   return { frontmatter, headings, totalLines: lines.length }
 }
 
-export async function executeLocalMcpTool(toolName: string, rawArguments: unknown): Promise<LocalMcpToolResult> {
+export async function executeLocalMcpTool(toolName: string, rawArguments: unknown, client?: import('./types').LocalMcpConnection): Promise<LocalMcpToolResult> {
   const input = inputRecord(rawArguments)
   try {
     const workspace = await workspaceKey()
+    if (client?.workspace && client.workspace !== workspace) return errorResult('workspace_changed', 'Client belongs to another workspace')
+    if (client?.folder) {
+      const root = await safeFolderPath(client.folder)
+      const inScope = (path: string) => path === root || path.startsWith(root + '/')
+      if (!toolName.startsWith('note_') || !root) return errorResult('forbidden', 'Outside authorized folder')
+      if (toolName === 'note_list') {
+        const folder = await safeFolderPath(optionalString(input, 'folderPath') || root)
+        if (!inScope(folder)) return errorResult('forbidden', 'Outside authorized folder')
+        input.folderPath = folder
+      } else {
+        const file = await safeMarkdownPath(requiredString(input, 'filePath'), toolName === 'note_create')
+        if (!file.startsWith(root + '/')) return errorResult('forbidden', 'Outside authorized folder')
+        input.filePath = file
+        if (toolName === 'note_move' || toolName === 'note_copy') {
+          const target = await safeFolderPath(optionalString(input, 'targetFolderPath') || root)
+          if (!inScope(target)) return errorResult('forbidden', 'Outside authorized folder')
+          input.targetFolderPath = target
+        }
+      }
+    }
     switch (toolName) {
       case 'notegen_get_context': {
         const article = useArticleStore.getState()
@@ -285,7 +304,7 @@ export async function executeLocalMcpTool(toolName: string, rawArguments: unknow
             selection: editor.selection,
           } : null,
           contentTypes: ['article', 'record', 'conversation', 'canvas'],
-          writableContentTypes: ['article', 'record', 'conversation', 'canvas'],
+          writableContentTypes: client?.permission === 'read' ? [] : ['article', 'record', 'conversation', 'canvas'],
         })
       }
       case 'notegen_search': {
@@ -360,11 +379,11 @@ export async function executeLocalMcpTool(toolName: string, rawArguments: unknow
         })
       }
       case 'note_update':
-        return updateWithRevision(input, () => requiredContent(input))
+        return updateWithRevision(workspace, input, () => requiredContent(input))
       case 'note_append':
-        return updateWithRevision(input, current => current + requiredContent(input))
+        return updateWithRevision(workspace, input, current => current + requiredContent(input))
       case 'note_patch':
-        return updateWithRevision(input, current => {
+        return updateWithRevision(workspace, input, current => {
           if (!Array.isArray(input.operations)) throw new Error('operations 必须是数组')
           const prepared = prepareEditorLineTransaction(current, input.operations)
           if (!prepared.ok) throw new Error(prepared.error)
@@ -491,9 +510,13 @@ export async function executeLocalMcpTool(toolName: string, rawArguments: unknow
         })
       }
       case 'conversation_list': {
-        const conversations = await getAllConversations()
+        if (input.archived !== undefined && typeof input.archived !== 'boolean') {
+          throw new Error('参数 archived 必须是布尔值')
+        }
+        const archived = input.archived === true
+        const conversations = (await getAllConversations()).filter(item => (item.archivedAt != null) === archived)
         await assertWorkspaceUnchanged(workspace)
-        return textResult(`找到 ${conversations.length} 个对话`, { conversations })
+        return textResult(`找到 ${conversations.length} 个${archived ? '已归档' : '未归档'}对话`, { archived, conversations })
       }
       case 'conversation_read': {
         const id = requiredInteger(input, 'id')
@@ -504,7 +527,9 @@ export async function executeLocalMcpTool(toolName: string, rawArguments: unknow
         const allMessages = await getChatsByConversation(id)
         const messages = allMessages.slice(offset, offset + limit)
         await assertWorkspaceUnchanged(workspace)
-        return textResult(`已读取对话“${conversation.title}”`, {
+        const archived = conversation.archivedAt != null
+        return textResult(`已读取对话“${conversation.title}”（${archived ? '已归档' : '未归档'}）`, {
+          archived,
           conversation,
           messages,
           offset,
@@ -518,7 +543,11 @@ export async function executeLocalMcpTool(toolName: string, rawArguments: unknow
       }
       case 'conversation_append': {
         const id = requiredInteger(input, 'id')
-        if (!await getConversation(id)) throw new Error(`对话不存在: ${id}`)
+        const conversation = await getConversation(id)
+        if (!conversation) throw new Error(`对话不存在: ${id}`)
+        if (conversation.archivedAt != null) {
+          return errorResult('conversation_archived', '该对话已归档，请先使用 conversation_restore 恢复后再追加消息。', { id })
+        }
         const role = input.role === 'assistant' || input.role === 'system'
           ? 'system'
           : input.role === 'user' ? 'user' : null
@@ -545,21 +574,31 @@ export async function executeLocalMcpTool(toolName: string, rawArguments: unknow
       }
       case 'conversation_open': {
         const id = requiredInteger(input, 'id')
+        const conversation = await getConversation(id)
+        if (!conversation) throw new Error(`对话不存在: ${id}`)
         await useChatStore.getState().switchConversation(id)
         await assertWorkspaceUnchanged(workspace)
-        return textResult('已在 NoteGen 中打开对话', { id })
+        const archived = conversation.archivedAt != null
+        return textResult(`已在 NoteGen 中打开对话（${archived ? '已归档' : '未归档'}）`, { id, archived })
       }
-      case 'conversation_delete': {
+      case 'conversation_archive':
+      case 'conversation_restore': {
         const id = requiredInteger(input, 'id')
-        await useChatStore.getState().deleteConversation(id)
+        const archived = toolName === 'conversation_archive'
+        const conversation = await getConversation(id)
+        if (!conversation) throw new Error(`对话不存在: ${id}`)
+        if ((conversation.archivedAt != null) !== archived) {
+          await useChatStore.getState().setConversationArchived(id, archived)
+        }
         await assertWorkspaceUnchanged(workspace)
-        return textResult('已删除对话', { id, deleted: true })
+        return textResult(archived ? '对话已归档，可使用 conversation_restore 恢复。' : '对话已恢复到历史列表。', { id, archived })
       }
+      case 'conversation_delete':
+        return errorResult('tool_removed', '已停用 conversation_delete。请使用 conversation_archive 归档对话，之后可通过 conversation_restore 找回。')
       case 'canvas_list': {
-        await useCanvasStore.getState().loadProjects()
-        const includeDeleted = input.includeDeleted === true
-        const state = useCanvasStore.getState()
-        const projects = includeDeleted ? [...state.projects, ...state.deletedProjects] : state.projects
+        const { getCanvasProjects } = await import('@/db/canvases')
+        const projects = await getCanvasProjects({ includeDeleted: input.includeDeleted === true })
+        projects.sort((left, right) => Number(Boolean(left.deletedAt)) - Number(Boolean(right.deletedAt)))
         await assertWorkspaceUnchanged(workspace)
         return textResult(`找到 ${projects.length} 个画布`, { projects })
       }

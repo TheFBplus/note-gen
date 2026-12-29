@@ -4,6 +4,40 @@ use tauri_plugin_store::StoreExt;
 pub const AUTOSTART_ARG: &str = "--autostart";
 
 #[cfg(target_os = "macos")]
+#[tauri::command]
+pub fn center_window_controls(window: tauri::WebviewWindow, height: f64) -> tauri::Result<()> {
+    use objc2_app_kit::{NSWindow, NSWindowButton, NSWindowStyleMask};
+    use objc2_foundation::NSPoint;
+
+    if (window.label() != "main" && !window.label().starts_with("editor-"))
+        || !(22.0..=80.0).contains(&height)
+    {
+        return Ok(());
+    }
+    let target = window.clone();
+    window.run_on_main_thread(move || {
+        let Ok(pointer) = target.ns_window() else { return };
+        // AppKit owns the window and its standard buttons. Only access them on the main thread.
+        let Some(native) = (unsafe { pointer.cast::<NSWindow>().as_ref() }) else { return };
+        if native.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            return;
+        }
+
+        // Tauri sizes the title bar container. AppKit can still offset its buttons inside it.
+        let center = NSPoint::new(0.0, native.frame().size.height - height / 2.0);
+        for kind in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+            let Some(button) = native.standardWindowButton(kind) else { continue };
+            let Some(parent) = (unsafe { button.superview() }) else { continue };
+            let frame = button.frame();
+            let y = parent.convertPoint_fromView(center, None).y - frame.size.height / 2.0;
+            if (frame.origin.y - y).abs() > 0.01 {
+                button.setFrameOrigin(NSPoint::new(frame.origin.x, y));
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn forward_editor_history(window: &tauri::Window, redo: bool) {
     let command = if redo { "redo" } else { "undo" };
     // With multiwebview enabled, Wry sends these Command shortcuts to the
@@ -100,10 +134,19 @@ pub fn setup_editor_menu(app: &AppHandle) -> tauri::Result<()> {
     app.set_menu(menu)?;
     app.on_menu_event(|app, event| {
         let id = event.id().as_ref();
-        if !matches!(id, "close-editor-tab" | "editor-undo" | "editor-redo") {
+        let document_action = id.strip_prefix("document-menu-");
+        if document_action.is_none()
+            && !matches!(id, "close-editor-tab" | "editor-undo" | "editor-redo")
+        {
             return;
         }
         if let Some(window) = app.windows().values().find(|window| window.is_focused().unwrap_or(false)) {
+            if let Some(action) = document_action {
+                if window.label() == "main" || window.label().starts_with("editor-") {
+                    let _ = window.emit_to(window.label(), "document-menu-action", action);
+                }
+                return;
+            }
             if id == "editor-undo" || id == "editor-redo" {
                 forward_editor_history(window, id == "editor-redo");
                 return;
@@ -162,7 +205,7 @@ fn handle_window_event(
 #[cfg(target_os = "windows")]
 fn restore_windows_webview_focus(window: &tauri::WebviewWindow) {
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
-    use windows61::{core::BOOL, Win32::UI::Input::KeyboardAndMouse::GetFocus};
+    use windows62::{core::BOOL, Win32::UI::Input::KeyboardAndMouse::GetFocus};
 
     let Ok(hwnd) = window.hwnd() else {
         return;

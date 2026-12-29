@@ -1,9 +1,7 @@
-import { Extension, type Editor, type RawCommands } from '@tiptap/core'
+import { Extension, type Editor, type Range, type RawCommands } from '@tiptap/core'
 import { Suggestion, SuggestionPluginKey } from '@tiptap/suggestion'
-import { suggestionOptions, findSlashMatch } from './suggestion'
-
-// Re-export for use in SlashCommandPortal
-export { registerMenuKeyDownHandler } from './suggestion'
+import useSettingStore from '@/stores/setting'
+import { suggestionOptions, findSlashMatch, type SlashCommandItem } from './suggestion'
 
 declare module '@tiptap/core' {
   interface Commands<ReturnType> {
@@ -21,7 +19,7 @@ export const SlashCommand = Extension.create({
       suggestion: {
         char: '/',
         pluginKey: SuggestionPluginKey,
-        command: ({ editor, range, props }: { editor: Editor; range: any; props: any }) => {
+        command: ({ editor, range, props }: { editor: Editor; range: Range; props: SlashCommandItem }) => {
           props.command({ editor, range })
         },
       },
@@ -33,7 +31,7 @@ export const SlashCommand = Extension.create({
       Suggestion({
         editor: this.editor,
         char: '/',
-        findSuggestionMatch: findSlashMatch,
+        findSuggestionMatch: trigger => useSettingStore.getState().enableSlashCommand ? findSlashMatch(trigger) : null,
         ...suggestionOptions,
         pluginKey: SuggestionPluginKey,
       }),
@@ -45,6 +43,7 @@ export const SlashCommand = Extension.create({
       triggerSlashCommand:
         () =>
         ({ editor }) => {
+          if (!useSettingStore.getState().enableSlashCommand) return false
           const tr = editor.state.tr
           tr.insertText('/')
           editor.view.dispatch(tr)

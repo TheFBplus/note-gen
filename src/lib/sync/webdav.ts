@@ -1,10 +1,14 @@
-import { conditionalHeaders, assertConditionalResponse, type RemoteWriteCondition } from './write-condition'
-import { fetch, Proxy } from '@tauri-apps/plugin-http'
+import { UploadBody } from './upload-body'
+import { readMoveDigest } from './move-content'
+import { syncHttpError } from './sync-http-error'
+import { lockedWebDAVMutation, underLock } from './webdav-locked-write'
+import { requireConditionalSupport, conditionalHeaders, assertConditionalResponse, verifyRemoteWriteCondition, type RemoteWriteCondition } from './write-condition'
+import { fetch, type Proxy } from '@tauri-apps/plugin-http'
 import { WebDAVConfig } from '@/types/sync'
 import { buildRepoContentPath, debugSyncPath, debugSyncPerf } from './remote-file'
 import { withRemotePathWriteLock } from './remote-write-lock'
 import {
-  isRemoteConnectionError, recoverRemoteMutation, recoverRemoteRead, RemoteMutationTransportError,
+  isRemoteConnectionError, recoverRemoteRead, recoverRemoteMutation, RemoteMutationTransportError,
   type RemoteMutationObservation,
 } from './remote-mutation-recovery'
 
@@ -31,8 +35,8 @@ function roundMs(value: number) {
   return Math.round(value)
 }
 
-function hasStrongWebDAVEtag(value: string): boolean {
-  return /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value)
+export function hasStrongWebDAVEtag(value: string | null | undefined): value is string {
+  return typeof value === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value)
 }
 
 function sameWebDAVBytes(left: Uint8Array, right: Uint8Array): boolean {
@@ -498,7 +502,7 @@ async function ensureParentDirsExist(
 export async function webdavUpload(
   config: WebDAVConfig,
   key: string,
-  content: string | Uint8Array,
+  content: string | Uint8Array | UploadBody,
   proxy?: Proxy,
   contentType = 'text/markdown; charset=utf-8',
   condition?: RemoteWriteCondition,
@@ -511,10 +515,34 @@ export async function webdavUpload(
   })
 }
 
+async function webdavNeedsLock(config: WebDAVConfig, key: string, proxy: Proxy | undefined, operation: 'create' | 'replace' | 'delete') {
+  const parent = key.slice(0, key.lastIndexOf('/') + 1)
+  const identity = JSON.stringify(['WebDAV', buildWebDAVUrl(config, parent), config.username, Boolean(proxy)])
+  return requireConditionalSupport(identity, operation, async (probe, method, headers) => {
+    const url = buildWebDAVUrl(config, parent + probe)
+    return fetch(url, {
+      method, proxy, maxRedirections: 0, connectTimeout: 15_000,
+      headers: { ...headers, Authorization: buildAuthHeader(config.username, config.password) },
+      body: method === 'PUT' ? new Uint8Array([1]) : undefined,
+    })
+  }).then(() => false, error => {
+    if (error instanceof Error && error.message === 'SYNC_SWITCH_CONDITIONAL_UNSUPPORTED') return true
+    throw error
+  })
+}
+
+function verifyWebDAVCondition(
+  config: WebDAVConfig, key: string, proxy: Proxy | undefined, headers: Record<string, string>,
+) {
+  return verifyRemoteWriteCondition(headers,
+    () => webdavHeadObject(config, key, proxy),
+    () => readWebDAVContent(config, key, readMoveDigest, proxy))
+}
+
 async function webdavUploadRaw(
   config: WebDAVConfig,
   key: string,
-  content: string | Uint8Array,
+  content: string | Uint8Array | UploadBody,
   proxy: Proxy | undefined,
   contentType: string,
   condition?: RemoteWriteCondition,
@@ -547,38 +575,49 @@ async function webdavUploadRaw(
     logPerf('ensureParentDirs')
 
     const url = buildWebDAVUrl(config, key)
-    const contentBytes = typeof content === 'string' ? new TextEncoder().encode(content) : Uint8Array.from(content)
+    const contentBytes = content instanceof UploadBody ? content : typeof content === 'string' ? new TextEncoder().encode(content) : Uint8Array.from(content)
     logPerf('encodeContent', {
       byteLength: contentBytes.byteLength,
     })
 
     let frozenCondition = condition ? { ...condition } : undefined
     if (!frozenCondition) {
-      try {
-        const previous = await webdavHeadObject(config, key, proxy)
-        if (!previous || hasStrongWebDAVEtag(previous.etag)) frozenCondition = { version: previous?.etag ?? null }
-      } catch { /* Keep the first ordinary write available when HEAD is unsupported. */ }
+      const previous = await webdavHeadObject(config, key, proxy)
+      if (previous && !hasStrongWebDAVEtag(previous.etag)) throw new Error('SYNC_SWITCH_CONDITIONAL_UNSUPPORTED')
+      frozenCondition = { version: previous?.etag ?? null }
     }
-    const originalVersion = frozenCondition?.version
-    const canReplay = Boolean(frozenCondition)
+    const originalVersion = frozenCondition.version
+    const needsLock = await webdavNeedsLock(config, key, proxy, originalVersion === null ? 'create' : 'replace')
     const conditions = conditionalHeaders(frozenCondition)
+    const verify = async () => {
+      await verifyWebDAVCondition(config, key, proxy, conditions)
+      await beforeWrite?.()
+    }
     const response = await recoverRemoteMutation<Response>({
-      beforeWrite,
-      send: () => fetch(url, {
+      beforeWrite: verify,
+      send: () => needsLock ? lockedWebDAVMutation(
+        url, buildAuthHeader(config.username, config.password), proxy, verify, originalVersion === null, contentBytes, contentType,
+      ) : contentBytes instanceof UploadBody ? contentBytes.send(url, new Headers({
+        ...conditions, Authorization: buildAuthHeader(config.username, config.password), 'Content-Type': contentType,
+      }), proxy) : fetch(url, {
         method: 'PUT',
         headers: {
           ...conditions, Authorization: buildAuthHeader(config.username, config.password),
           'Content-Type': contentType, 'Content-Length': contentBytes.byteLength.toString(),
         },
-        body: contentBytes, proxy,
+        body: contentBytes, proxy, maxRedirections: 0,
       }),
       reconcile: async () => {
-        const remote = await recoverRemoteRead(() => webdavDownloadBytesInternal(config, key, proxy))
-        if (remote && sameWebDAVBytes(remote.content, contentBytes)) {
+        const remote = contentBytes instanceof UploadBody
+          ? await recoverRemoteRead(() => readWebDAVContent(config, key, readMoveDigest, proxy))
+          : await recoverRemoteRead(() => webdavDownloadBytesInternal(config, key, proxy))
+        if (remote && (contentBytes instanceof UploadBody
+          ? 'hash' in remote.content && remote.content.hash === contentBytes.hash
+          : remote.content instanceof Uint8Array && sameWebDAVBytes(remote.content, contentBytes))) {
           return { state: 'applied', value: new Response(null, { status: 200, headers: { ETag: remote.etag } }) }
         }
-        if (canReplay && ((!remote && originalVersion === null)
-          || (remote && conditions['If-Match'] === remote.etag))) return { state: 'unchanged' }
+        if ((!remote && originalVersion === null)
+          || (remote && conditions['If-Match'] === remote.etag)) return { state: 'unchanged' }
         throw new Error('SYNC_SWITCH_STALE')
       },
     })
@@ -637,11 +676,12 @@ async function webdavUploadRaw(
 /**
  * 从 WebDAV 下载文件
  */
-async function webdavDownloadBytesInternal(
+async function readWebDAVContent<T extends { byteLength: number }>(
   config: WebDAVConfig,
   key: string,
+  consume: (response: Response) => Promise<T>,
   proxy?: Proxy
-): Promise<{ content: Uint8Array; etag: string; lastModified: string } | null> {
+): Promise<{ content: T; etag: string; lastModified: string } | null> {
   const startedAt = getPerfNow()
   try {
     if (shouldSkipForTemporaryBlock(config, 'download', { key })) {
@@ -666,12 +706,12 @@ async function webdavDownloadBytesInternal(
 
     if (response.status === 200) {
       const textStartedAt = getPerfNow()
-      const content = new Uint8Array(await response.arrayBuffer())
+      const content = await consume(response)
       const etag = response.headers.get('ETag') || ''
       const lastModified = response.headers.get('Last-Modified') || ''
       debugSyncPerf('webdav.download.readBody', {
         key,
-        contentLength: content.length,
+        contentLength: content.byteLength,
         stepMs: roundMs(getPerfNow() - textStartedAt),
         totalMs: roundMs(getPerfNow() - startedAt),
       })
@@ -697,7 +737,7 @@ async function webdavDownloadBytesInternal(
       if (!isTemporaryBlockStatus(response.status)) {
         console.error('WebDAV Download failed:', response.status, errorText)
       }
-      throw new Error(`webdav / ${key}: HTTP ${response.status}`)
+      throw syncHttpError(response, `webdav / ${key}`)
     }
   } catch (error) {
     debugSyncPerf('webdav.download.failed', {
@@ -708,6 +748,18 @@ async function webdavDownloadBytesInternal(
     console.error('WebDAV download error:', error)
     throw error
   }
+}
+
+async function webdavDownloadBytesInternal(
+  config: WebDAVConfig,
+  key: string,
+  proxy?: Proxy
+): Promise<{ content: Uint8Array; etag: string; lastModified: string } | null> {
+  return readWebDAVContent(config, key, async response => new Uint8Array(await response.arrayBuffer()), proxy)
+}
+
+export function webdavMoveDigest(config: WebDAVConfig, key: string, sink?: (chunk: Uint8Array) => Promise<void>) {
+  return readWebDAVContent(config, key, response => readMoveDigest(response, undefined, sink))
 }
 
 export async function webdavDownloadBytes(
@@ -727,9 +779,127 @@ export async function webdavDownload(
   return file ? { ...file, content: new TextDecoder().decode(file.content) } : null
 }
 
-/**
- * 删除 WebDAV 文件
- */
+function strongEtag(value: string | null | undefined) {
+  const trimmed = value?.trim()
+  return hasStrongWebDAVEtag(trimmed) ? trimmed : undefined
+}
+
+interface Resource {
+  key: string
+  type: 'file' | 'directory'
+  etag?: string
+}
+
+function webDAVResources(failure: (stage: string, detail: string) => Error) {
+  const parseResources = (xml: string, url: string, key: string, depth: '0' | '1'): Resource[] => {
+    const document = new DOMParser().parseFromString(xml, 'application/xml')
+    if (document.getElementsByTagNameNS('*', 'parsererror').length
+      || document.documentElement.localName !== 'multistatus'
+      || document.documentElement.namespaceURI !== 'DAV:') throw failure('读取资源信息', 'WebDAV 响应格式无效')
+    const children = (element: Element, name: string) => Array.from(element.children)
+      .filter(child => child.namespaceURI === 'DAV:' && child.localName === name)
+    const text = (element: Element, name: string) => children(element, name)[0]?.textContent?.trim() || ''
+    const status = (value: string) => Number(/^HTTP\/\S+\s+(\d{3})\b/.exec(value)?.[1] || 0)
+    const requested = new URL(url)
+    const requestedPath = decodeURIComponent(requested.pathname).replace(/\/+$/, '')
+    const seen = new Set<string>()
+    const resources: Resource[] = []
+    for (const response of children(document.documentElement, 'response')) {
+      const resourceStatus = status(text(response, 'status'))
+      if (resourceStatus >= 400) throw failure('读取资源信息', `目录成员请求失败（HTTP ${resourceStatus}）`)
+      const properties = children(response, 'propstat')
+        .filter(propstat => {
+          const code = status(text(propstat, 'status'))
+          return code >= 200 && code < 300
+        }).flatMap(propstat => children(propstat, 'prop'))
+      const resourceTypes = properties.flatMap(prop => children(prop, 'resourcetype'))
+      if (!resourceTypes.length) throw failure('读取资源信息', '资源类型缺失，无法确认完整目录')
+      const href = text(response, 'href')
+      if (!href) throw failure('读取资源信息', '目录成员缺少路径')
+      const actual = new URL(href, `${url.replace(/\/+$/, '')}/`)
+      const actualPath = decodeURIComponent(actual.pathname).replace(/\/+$/, '')
+      if (actual.origin !== requested.origin) throw failure('读取资源信息', '目录成员来源异常')
+      const relative = actualPath === requestedPath ? '' : actualPath.startsWith(`${requestedPath}/`)
+        ? actualPath.slice(requestedPath.length + 1) : null
+      if (relative === null || relative.includes('/') || (depth === '0' && relative)
+        || relative === '.' || relative === '..' || seen.has(relative)) {
+        throw failure('读取资源信息', '目录成员路径重复或超出请求范围')
+      }
+      seen.add(relative)
+      const etag = strongEtag(properties.map(prop => text(prop, 'getetag')).find(Boolean))
+      resources.push({
+        key: relative ? `${key}/${relative}` : key,
+        type: resourceTypes.some(type => children(type, 'collection').length) ? 'directory' : 'file',
+        etag,
+      })
+    }
+    if (!seen.has('')) throw failure('读取资源信息', '响应缺少请求资源，无法确认路径状态')
+    return resources
+  }
+  const properties = '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/></d:prop></d:propfind>'
+  return { properties, parseResources }
+}
+
+/** A collection's ETag does not protect its children. Inventory the complete
+ * subtree under an exclusive DAV lock, then require the same token at DELETE. */
+export async function webdavDeleteFolder(
+  config: WebDAVConfig, key: string, isAcceptedVersion: (path: string, etag: string) => boolean,
+  beforeWrite: () => Promise<void>, proxy?: Proxy,
+): Promise<boolean> {
+  if (!key || key.includes('\\') || key.split('/').some(part => !part || part.startsWith('.'))) {
+    throw new Error('Invalid WebDAV folder path')
+  }
+  config = { ...config }
+  const authorization = buildAuthHeader(config.username, config.password)
+  const request = async (url: string, method: string, headers?: Record<string, string>, body?: Uint8Array<ArrayBuffer>) => {
+    if (method !== 'UNLOCK') {
+      if (shouldSkipForTemporaryBlock(config, 'deleteFolder', { key })) throw new Error('WebDAV temporarily blocked')
+      await beforeWrite()
+    }
+    const response = await fetch(url, {
+      method, headers: { ...headers, Authorization: authorization }, body, proxy, maxRedirections: 0, connectTimeout: 15_000,
+    })
+    markTemporaryBlocked(config, response, 'deleteFolder')
+    return response
+  }
+  const { properties, parseResources } = webDAVResources((stage, detail) => new Error(stage + '：' + detail))
+  const readDirectory = async (path: string, depth: '0' | '1') => {
+    const url = buildWebDAVUrl(config, path) + '/'
+    const response = await request(url, 'PROPFIND', {
+      Depth: depth, 'Content-Type': 'application/xml; charset=utf-8',
+    }, new TextEncoder().encode(properties))
+    if (response.status === 404) return null
+    if (!isPropfindSuccess(response.status)) throw new Error('WebDAV PROPFIND HTTP ' + response.status)
+    const entries = parseResources(await response.text(), url, path, depth)
+    if (!entries.some(entry => entry.key === path && entry.type === 'directory')) throw new Error('SYNC_SWITCH_STALE')
+    return entries
+  }
+  return withWebDAVPathWriteLock(config, [key], async () => {
+    if (!await readDirectory(key, '0')) return true
+    const url = buildWebDAVUrl(config, key) + '/'
+    const response = await underLock(url, request, async token => {
+      const folders = [key]
+      for (const path of folders) {
+        const entries = await readDirectory(path, '1')
+        if (!entries) throw new Error('SYNC_SWITCH_STALE')
+        for (const entry of entries) {
+          if (entry.key === path) continue
+          if (entry.type === 'directory') {
+            if (folders.length >= 100_000) throw new Error('Too many WebDAV folders')
+            folders.push(entry.key)
+          } else {
+            if (!entry.etag) throw new Error('SYNC_SWITCH_CONDITIONAL_UNSUPPORTED')
+            if (!isAcceptedVersion(entry.key, entry.etag)) throw new Error('SYNC_SWITCH_STALE')
+          }
+        }
+      }
+      return request(url, 'DELETE', { Depth: 'infinity', If: '(' + token + ')' })
+    }, 'infinity')
+    return [200, 204, 404].includes(response.status) && await readDirectory(key, '0') === null
+  })
+}
+
+/** 删除 WebDAV 文件 */
 export async function webdavDelete(
   config: WebDAVConfig, key: string, proxy?: Proxy, condition?: RemoteWriteCondition,
   beforeWrite?: () => Promise<void>,
@@ -754,25 +924,31 @@ async function webdavDeleteRaw(
 
     let frozenCondition = condition ? { ...condition } : undefined
     if (!frozenCondition) {
-      try {
-        const previous = await webdavHeadObject(config, key, proxy)
-        if (!previous) return true
-        if (hasStrongWebDAVEtag(previous.etag)) frozenCondition = { version: previous.etag }
-      } catch { /* HEAD support is not required for the original first delete. */ }
+      const previous = await webdavHeadObject(config, key, proxy)
+      if (!previous) return true
+      if (previous && !hasStrongWebDAVEtag(previous.etag)) throw new Error('SYNC_SWITCH_CONDITIONAL_UNSUPPORTED')
+      frozenCondition = { version: previous?.etag ?? null }
     }
-    const canReplay = Boolean(frozenCondition)
+    if (frozenCondition.version === null) throw new Error('SYNC_SWITCH_STALE')
+    const needsLock = await webdavNeedsLock(config, key, proxy, 'delete')
     const conditions = conditionalHeaders(frozenCondition)
+    const verify = async () => {
+      await verifyWebDAVCondition(config, key, proxy, conditions)
+      await beforeWrite?.()
+    }
     const response = await recoverRemoteMutation<Response>({
-      beforeWrite,
-      send: () => fetch(url, {
+      beforeWrite: verify,
+      send: () => needsLock ? lockedWebDAVMutation(
+        url, buildAuthHeader(config.username, config.password), proxy, verify, false,
+      ) : fetch(url, {
         method: 'DELETE',
         headers: { ...conditions, Authorization: buildAuthHeader(config.username, config.password) },
-        proxy,
+        proxy, maxRedirections: 0,
       }),
       reconcile: async () => {
         const remote = await recoverRemoteRead(() => webdavHeadObject(config, key, proxy))
         if (!remote) return { state: 'applied', value: new Response(null, { status: 204 }) }
-        if (canReplay && conditions['If-Match'] === remote.etag) return { state: 'unchanged' }
+        if (conditions['If-Match'] === remote.etag) return { state: 'unchanged' }
         throw new Error('SYNC_SWITCH_STALE')
       },
     })
@@ -836,7 +1012,7 @@ export async function webdavHeadObject(
       if (!isTemporaryBlockStatus(response.status)) {
         console.error('WebDAV HeadObject failed:', response.status, errorText)
       }
-      throw new Error(`WebDAV metadata request failed: HTTP ${response.status}`)
+      throw syncHttpError(response, `WebDAV metadata request failed`)
     }
   } catch (error) {
     debugSyncPerf('webdav.headObject.failed', {
@@ -928,7 +1104,7 @@ export async function webdavListObjects(
       }
       const detail = errorText.trim()
       const reason = detail && !detail.startsWith('<') ? `: ${detail.slice(0, 300)}` : ''
-      throw new Error(`WebDAV directory request failed: HTTP ${response.status}${reason}`)
+      throw syncHttpError(response, 'WebDAV directory request failed', reason)
     }
   } catch (error) {
     debugSyncPerf('webdav.listObjects.failed', {
@@ -1096,11 +1272,6 @@ async function webdavMovePathRaw(
   const current = async () => {
     if (!await assertCurrent()) throw failure('校验上下文', '同步配置或本地迁移状态已变化，待办已保留')
   }
-  const strongEtag = (value: string | null | undefined): string | undefined => {
-    const trimmed = value?.trim()
-    // Preserve the server's quoted value: weak validators cannot guard MOVE.
-    return trimmed && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(trimmed) ? trimmed : undefined
-  }
   const hash = async (bytes: Uint8Array) => {
     const digest = await crypto.subtle.digest('SHA-256', Uint8Array.from(bytes).buffer)
     return Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('')
@@ -1114,17 +1285,20 @@ async function webdavMovePathRaw(
     extraHeaders: Record<string, string> = {},
     body?: string,
     reconcile?: () => Promise<RemoteMutationObservation<Response>>,
-  ): Promise<{ status: number; text: string; bytes?: Uint8Array; etag?: string }> => {
+  ): Promise<{ status: number; text: string; digest?: string; etag?: string }> => {
     let controller = new AbortController()
     let timeout: ReturnType<typeof setTimeout> | undefined
+    const resetTimeout = () => {
+      clearTimeout(timeout)
+      timeout = setTimeout(() => controller.abort(), 15_000)
+    }
     const prepare = async () => {
       await current()
       if (shouldSkipForTemporaryBlock(config, 'movePath', { source, target })) {
         throw failure(stage, '服务端暂时限制请求，待办已保留')
       }
-      clearTimeout(timeout)
       controller = new AbortController()
-      timeout = setTimeout(() => controller.abort(), 15_000)
+      resetTimeout()
     }
     const send = () => fetch(url, {
       method, headers: { ...headers, ...extraHeaders }, body,
@@ -1165,8 +1339,8 @@ async function webdavMovePathRaw(
           // MOVE/MKCOL have already been acknowledged by their status; only
           // PROPFIND requires a response body to establish the remote state.
           text: method === 'PROPFIND' && isPropfindSuccess(response.status) ? await response.text() : '',
-          bytes: method === 'GET' && response.status === 200
-            ? new Uint8Array(await response.arrayBuffer()) : undefined,
+          digest: method === 'GET' && response.status === 200
+            ? (await readMoveDigest(response, resetTimeout)).hash : undefined,
         }
       } catch (error) {
         // Native transport failures can contain proxy credentials or server
@@ -1180,57 +1354,7 @@ async function webdavMovePathRaw(
       clearTimeout(timeout)
     }
   }
-  interface Resource {
-    key: string
-    type: 'file' | 'directory'
-    etag?: string
-  }
-  const parseResources = (xml: string, url: string, key: string, depth: '0' | '1'): Resource[] => {
-    const document = new DOMParser().parseFromString(xml, 'application/xml')
-    if (document.getElementsByTagNameNS('*', 'parsererror').length
-      || document.documentElement.localName !== 'multistatus'
-      || document.documentElement.namespaceURI !== 'DAV:') throw failure('读取资源信息', 'WebDAV 响应格式无效')
-    const children = (element: Element, name: string) => Array.from(element.children)
-      .filter(child => child.namespaceURI === 'DAV:' && child.localName === name)
-    const text = (element: Element, name: string) => children(element, name)[0]?.textContent?.trim() || ''
-    const status = (value: string) => Number(/^HTTP\/\S+\s+(\d{3})\b/.exec(value)?.[1] || 0)
-    const requested = new URL(url)
-    const requestedPath = decodeURIComponent(requested.pathname).replace(/\/+$/, '')
-    const seen = new Set<string>()
-    const resources: Resource[] = []
-    for (const response of children(document.documentElement, 'response')) {
-      const resourceStatus = status(text(response, 'status'))
-      if (resourceStatus >= 400) throw failure('读取资源信息', `目录成员请求失败（HTTP ${resourceStatus}）`)
-      const properties = children(response, 'propstat')
-        .filter(propstat => {
-          const code = status(text(propstat, 'status'))
-          return code >= 200 && code < 300
-        }).flatMap(propstat => children(propstat, 'prop'))
-      const resourceTypes = properties.flatMap(prop => children(prop, 'resourcetype'))
-      if (!resourceTypes.length) throw failure('读取资源信息', '资源类型缺失，无法确认完整目录')
-      const href = text(response, 'href')
-      if (!href) throw failure('读取资源信息', '目录成员缺少路径')
-      const actual = new URL(href, `${url.replace(/\/+$/, '')}/`)
-      const actualPath = decodeURIComponent(actual.pathname).replace(/\/+$/, '')
-      if (actual.origin !== requested.origin) throw failure('读取资源信息', '目录成员来源异常')
-      const relative = actualPath === requestedPath ? '' : actualPath.startsWith(`${requestedPath}/`)
-        ? actualPath.slice(requestedPath.length + 1) : null
-      if (relative === null || relative.includes('/') || (depth === '0' && relative)
-        || relative === '.' || relative === '..' || seen.has(relative)) {
-        throw failure('读取资源信息', '目录成员路径重复或超出请求范围')
-      }
-      seen.add(relative)
-      const etag = strongEtag(properties.map(prop => text(prop, 'getetag')).find(Boolean))
-      resources.push({
-        key: relative ? `${key}/${relative}` : key,
-        type: resourceTypes.some(type => children(type, 'collection').length) ? 'directory' : 'file',
-        etag,
-      })
-    }
-    if (!seen.has('')) throw failure('读取资源信息', '响应缺少请求资源，无法确认路径状态')
-    return resources
-  }
-  const properties = '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/></d:prop></d:propfind>'
+  const { properties, parseResources } = webDAVResources(failure)
   const readResources = async (key: string, depth: '0' | '1') => {
     const url = buildWebDAVUrl(config, key)
     const response = await request(url, 'PROPFIND', '读取资源信息', {
@@ -1239,6 +1363,18 @@ async function webdavMovePathRaw(
     if (response.status === 404) return null
     if (!isPropfindSuccess(response.status)) throw failure('读取资源信息', `请求被拒绝（HTTP ${response.status}）`)
     return parseResources(response.text, url, key, depth)
+  }
+  const caseOnly = getParentKey(source) === getParentKey(target)
+    && source.normalize('NFC').toLowerCase() === target.normalize('NFC').toLowerCase()
+  const actualSpelling = async () => {
+    const parent = getParentKey(source)
+    const entries = await readResources(parent, '1')
+    const names = entries?.map(entry => parent ? entry.key : entry.key.replace(/^\//, ''))
+      .filter(name => name.normalize('NFC').toLowerCase() === source.normalize('NFC').toLowerCase())
+    if (!names || names.length !== 1 || (names[0] !== source && names[0] !== target)) {
+      throw failure('校验路径', '无法确认文件名大小写，未覆盖原有文件')
+    }
+    return names[0]
   }
   const snapshot = async (key: string): Promise<WebDAVPathIdentity | null> => {
     const root = await readResources(key, '0')
@@ -1254,10 +1390,10 @@ async function webdavMovePathRaw(
       if (entry.type === 'file') {
         const response = await request(buildWebDAVUrl(config, entry.key), 'GET', '读取文件快照',
           entry.etag ? { 'If-Match': entry.etag } : {})
-        if (response.status !== 200 || !response.bytes || (entry.etag && response.etag && entry.etag !== response.etag)) {
+        if (response.status !== 200 || !response.digest || (entry.etag && response.etag && entry.etag !== response.etag)) {
           throw failure('读取文件快照', `文件已变化或请求失败（HTTP ${response.status}）`)
         }
-        const digest = await hash(response.bytes)
+        const digest = response.digest
         files.push({ path: relative, digest, etag: response.etag })
         entries.push([relative, 'file', digest])
       } else {
@@ -1290,8 +1426,9 @@ async function webdavMovePathRaw(
         }] : []
     })
   }
-  const sourceEntry = await snapshot(source)
-  const targetEntry = await snapshot(target)
+  const spelling = caseOnly ? await actualSpelling() : undefined
+  const sourceEntry = spelling === target ? null : await snapshot(source)
+  const targetEntry = spelling === source ? null : await snapshot(target)
   await current()
   if (!sourceEntry) {
     if (targetEntry && expected && targetEntry.type === expected.type && targetEntry.digest === expected.digest) {
@@ -1353,8 +1490,9 @@ async function webdavMovePathRaw(
   else if (sourceEntry.etag) moveHeaders['If-Match'] = sourceEntry.etag
   const moved = await request(
     `${buildWebDAVUrl(config, source)}${collectionSuffix}`, 'MOVE', '远端重命名', moveHeaders, undefined, async () => {
-      const remaining = await recoverRemoteRead(() => snapshot(source))
-      const destination = await recoverRemoteRead(() => snapshot(target))
+      const exact = caseOnly ? await recoverRemoteRead(actualSpelling) : undefined
+      const remaining = exact === target ? null : await recoverRemoteRead(() => snapshot(source))
+      const destination = exact === source ? null : await recoverRemoteRead(() => snapshot(target))
       if (!remaining && destination?.type === identity.type && destination.digest === identity.digest) {
         return { state: 'applied', value: new Response(null, { status: 201 }) }
       }
@@ -1377,6 +1515,7 @@ async function webdavMovePathRaw(
     throw failure('远端重命名', detail)
   }
   await current()
+  if (caseOnly && await actualSpelling() !== target) throw failure('核对重命名结果', '远端未保留新名称的大小写，待办已保留')
   // The server has confirmed MOVE. A later edit at the destination must not
   // strand an already completed rename; only rebind unchanged file versions.
   let after: WebDAVPathIdentity | null = null

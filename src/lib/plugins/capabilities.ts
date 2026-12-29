@@ -1,0 +1,3 @@
+export const mainCapabilities = ['credentials', 'chat-message-read', 'scheduled-tasks', 'chat-context', 'stable-note-id', 'note-query', 'note-patch', 'workspace-vectors', 'credential-token', 'embedded-views', 'workspace-views', 'contextual-views', 'editor-actions', 'records', 'chat-draft', 'ai-generation', 'ui-prompts', 'document-rendering', 'document-preview', 'html-export', 'html-copy', 'clipboard-write', 'file-export', 'editor-styles', 'terminal', 'related-notes-search']
+export const editorCapabilities = ['document-rendering', 'html-export', 'html-copy', 'clipboard-write', 'file-export', 'editor-styles']
+export const hostApiVersion: string = '0.1.13'

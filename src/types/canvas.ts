@@ -172,6 +172,8 @@ export interface CanvasNode {
 
 export interface CanvasEdge {
   id: string
+  sourceHandle?: string | null
+  targetHandle?: string | null
   source: string
   target: string
   label?: string
@@ -251,6 +253,8 @@ export interface CanvasProject {
   pinnedAt?: number | null
   deletedAt?: number | null
 }
+
+export type CanvasProjectSummary = Omit<CanvasProject, 'document' | 'history'>
 
 export interface CanvasProjectRow {
   id: string

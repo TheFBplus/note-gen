@@ -8,7 +8,7 @@ import useSettingStore from '@/stores/setting'
 import useArticleStore from '@/stores/article'
 import emitter, { type Events } from '@/lib/emitter'
 import { getSelfHostedSyncRuntime } from '@/lib/self-hosted-sync/runtime'
-import { enqueueStaticAssetSync } from '@/lib/sync/static-asset-sync-queue'
+import { enqueueWatchedStaticAsset } from '@/lib/sync/static-asset-sync-queue'
 import {
   capturePluginWorkspaceBindingForWorkspace,
   emitPluginNoteChange,
@@ -69,6 +69,10 @@ export function useWorkspaceFileWatcher() {
       unwatch = await watch(workspaceRoot, event => {
         if (disposed) return
         if (workspacePath !== useSettingStore.getState().workspacePath) return
+        // Reading a snapshot must not mark the note dirty or notify plugins of an edit.
+        if (typeof event.type !== 'string' && ('access' in event.type
+          || ('modify' in event.type && event.type.modify.kind === 'metadata'
+            && event.type.modify.mode === 'access-time'))) return
         void getSelfHostedSyncRuntime().wake('file-watcher')
         const pluginWorkspaceBinding = capturePluginWorkspaceBindingForWorkspace(
           workspacePath,
@@ -87,7 +91,9 @@ export function useWorkspaceFileWatcher() {
 
         const changedPaths = getChangedFilePaths(event, relativePaths)
         for (const relativePath of changedPaths) {
-          enqueueStaticAssetSync(relativePath)
+          void enqueueWatchedStaticAsset(relativePath)
+          // Include text formats other than .md without sending them to the Wiki indexer.
+          emitter.emit('editor-disk-change', { path: relativePath, workspaceRoot })
         }
 
         // Ignore events that only point at hidden or out-of-workspace entries.
@@ -99,7 +105,7 @@ export function useWorkspaceFileWatcher() {
         }
 
         if (!isStructuralEvent(event)) {
-          for (const relativePath of relativePaths) {
+          for (const relativePath of changedPaths) {
             useArticleStore.getState().markFileDirty(relativePath)
           }
           for (const path of notePaths) emitNoteChange({ type: 'changed', path })
@@ -162,6 +168,23 @@ export function useWorkspaceFileWatcher() {
         // The rename transaction owns these rows until it commits locally.
         // Keep unrelated structural changes from the same watcher batch visible.
         if (relativePaths.length > 0 && treePaths.length === 0) return
+        // A rename can arrive as a pair or as two unrelated events. Only a
+        // reported pair is reliable enough to follow an open document.
+        if (typeof event.type !== 'string') {
+          const rename = 'modify' in event.type && event.type.modify.kind === 'rename' ? event.type.modify : null
+          const paired = rename && (rename.mode === 'both' || rename.mode === 'any') && treePaths.length === 2
+          if ('remove' in event.type || rename?.mode === 'from' || paired || rename?.mode === 'any') {
+            const active = state.activeFilePath
+            const source = (paired ? treePaths.slice(0, 1) : treePaths)
+              .find(path => active === path || active.startsWith(path + '/'))
+            if (source) {
+              emitter.emit('editor-disk-change', {
+                path: active, workspaceRoot,
+                movedTo: paired ? treePaths[1] + active.slice(source.length) : undefined,
+              })
+            }
+          }
+        }
         if (typeof event.type !== 'string' && 'create' in event.type && event.type.create.kind === 'file') {
           const updated = treePaths.length > 0 && treePaths
             .map(path => state.reconcileLocalFile(path, true))
@@ -217,6 +240,7 @@ export function useWorkspaceFileWatcher() {
         recursive: true,
         delayMs: 300,
       })
+      if (disposed) unwatch()
     }
 
     void startWatching().catch(error => {

@@ -1,34 +1,48 @@
 "use client"
+import { useMobileChatSession } from '@/contexts/mobile-chat-session'
 import { registerPluginChatComposer } from '@/lib/plugins/chat-bridge'
 import { PluginError } from '@notegen/plugin-api'
+import { PluginContextPicker, PluginReferences, type PluginReference } from '@/components/plugins/plugin-chat-services'
+import { currentService, type PluginService } from '@/lib/plugins/services'
 import { PluginEmbeddedViews } from '@/components/plugins/plugin-embedded-views'
 import * as React from "react"
+import { useShallow } from 'zustand/react/shallow'
+import { flushSync } from "react-dom"
 import { useEffect, useRef, useState, useCallback } from "react"
-import useSettingStore from "@/stores/setting"
+import useSettingStore, { useSettingsHydrationStore } from "@/stores/setting"
 import { Textarea } from "@/components/ui/textarea"
-import useChatStore from "@/stores/chat"
+import { Button } from '@/components/ui/button'
+import { useInitialSetupStore } from '@/stores/initial-setup'
+import { useDesktopOnboardingStore } from '@/stores/desktop-onboarding'
+import { mobileHaptic } from '@/lib/mobile-haptics'
+import useChatStore, { currentArchivedConversation, mobileComposerKey } from "@/stores/chat"
 import useArticleStore from "@/stores/article"
 import useCanvasStore from "@/stores/canvas"
+import { getCanvasProject } from "@/db/canvases"
 import { useTranslations } from 'next-intl'
 import { useLocalStorage } from 'react-use';
 import { getDefaultArticleAbsolutePath, getFilePathOptions, getWorkspacePath } from "@/lib/workspace"
+import { ChatVoiceInput } from './chat-voice-input'
 import { ChatSend, type ChatSendHandle } from "./chat-send"
 import { isLinkedFolder, LinkedResource, MarkdownFile, LinkedFolder } from "@/lib/files"
-import emitter from "@/lib/emitter"
+import emitter, { type Events } from "@/lib/emitter"
 import { ChatToolsDrawer } from "@/app/mobile/chat/components/chat-tools-drawer"
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { ImageAttachments, ImageAttachment } from "./image-attachments"
-import { ImageIcon } from "lucide-react"
+import { Archive, ImageIcon, KeyboardOff, Play } from "lucide-react"
+import { ConversationActions } from "./conversation-actions"
 import { isMobileDevice } from '@/lib/check'
 import type { PendingQuote } from "@/stores/chat"
 import { AgentPermissionModeSelect } from "./agent-permission-mode"
 import { AgentPendingMessageList } from "./agent-pending-message-list"
 import { ContextUsageIndicator } from "./context-usage-indicator"
 import { readFile, readTextFile, writeFile, BaseDirectory, exists, mkdir, stat } from "@tauri-apps/plugin-fs"
-import { ShineBorder } from "@/components/ui/shine-border"
+import { ActivityShineBorder } from "@/components/ui/shine-border"
 import { toast } from "@/hooks/use-toast"
 import { cn } from "@/lib/utils"
-import { buildTypingFrames } from './onboarding-typing'
+import { buildTypingFrames } from './prompt-typing'
+import { collectGroupedChatModels, findGroupedChatModel } from './model-selection'
 import { ChatToolsPopover } from './chat-tools-popover'
 import { AttachmentAddMenu } from './attachment-add-menu'
 import { PendingFileAttachments } from './chat-file-attachments'
@@ -111,10 +125,62 @@ function createImageAttachmentId(prefix: string) {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
-export const ChatInput = React.memo(function ChatInput() {
-  const [text, setText] = useState("")
+const CHAT_PLACEHOLDERS = ['default', 'chat', 'write', 'create', 'task', 'help', 'shortcuts'] as const
+
+interface MobileDraft {
+  text: string
+  images: ImageAttachment[]
+  files: RuntimeChatAttachment[]
+  skills: SkillMetadata[]
+  mentions: (MentionedContext & { searchDraft?: string })[]
+  locks: string[]
+  quote: PendingQuote | null
+  canvas: CanvasSelectionContext | null
+}
+
+export type MobileDrafts = Map<string, MobileDraft>
+
+export function MobileChatInput() {
+  const workspace = useSettingStore(state => state.workspacePath)
+  return <WorkspaceComposer key={workspace} />
+}
+
+function WorkspaceComposer() {
+  const session = useMobileChatSession()
+  const [fallback] = useState<MobileDrafts>(() => new Map())
+  const drafts = session?.drafts ?? fallback
+  const key = useChatStore(mobileComposerKey)
+  return <ChatInput key={key} drafts={drafts} />
+}
+
+function resizeComposer(textarea: HTMLTextAreaElement) {
+  // Preserve the visible lines while measuring a draft edited in the middle.
+  const scrollTop = textarea.scrollTop
+  textarea.style.height = 'auto'
+  textarea.style.height = `${Math.min(textarea.scrollHeight, 240)}px`
+  if (scrollTop) textarea.scrollTop = scrollTop
+}
+
+export const ChatInput = React.memo(function ChatInput({ drafts }: { drafts?: MobileDrafts }) {
+  const mobileApp = !!drafts
+  const [draft] = useState(() => {
+    const chat = useChatStore.getState()
+    return chat.isTemporaryConversation ? undefined : drafts?.get(mobileComposerKey(chat))
+  })
+  const [text, setTextValue] = useState(draft?.text ?? "")
+  const [onboardingDraft, setOnboardingDraft] = useState<{ attemptId: string; prompt: string } | null>(null)
+  const onboardingDraftRef = useRef(onboardingDraft)
+  const prefilledOnboardingAttempt = useRef<string | null>(null)
+  const [retryOnboardingAttempt, setRetryOnboardingAttempt] = useState<string | null>(null)
+  const setText = useCallback((value: string) => {
+    if (onboardingDraftRef.current) {
+      onboardingDraftRef.current = null
+      setOnboardingDraft(null)
+    }
+    setTextValue(value)
+  }, [])
   const pluginDraftRef = useRef(text)
-  pluginDraftRef.current = text
+  React.useLayoutEffect(() => { pluginDraftRef.current = text }, [text])
   useEffect(() => registerPluginChatComposer(options => {
     const current = pluginDraftRef.current
     if (options.mode === 'replace' && current && !options.overwrite) throw new PluginError('Conflict', 'The chat draft is not empty')
@@ -123,43 +189,75 @@ export const ChatInput = React.memo(function ChatInput() {
     pluginDraftRef.current = next
     setText(next)
     requestAnimationFrame(() => textareaRef.current?.focus())
-  }), [])
+  }), [setText])
 
-  const { primaryModel } = useSettingStore()
+  const { primaryModel, aiModelList, autoLinkOpenContent, workspacePath } = useSettingStore()
+  const archivedConversation = useChatStore(currentArchivedConversation)
+  const savedTaskId = useChatStore(state => {
+    if (state.loading || !state.currentConversationId || state.chats.length !== 1) return
+    const [message] = state.chats
+    if (message.type !== 'chat' || message.agentHistory || !message.content?.trim()) return
+    // The conversation tool saves the conversation and its initial message
+    // together. Don't offer to run arbitrary old replies or imported UI blocks.
+    const conversation = state.conversations.find(item => item.id === message.conversationId)
+    if (conversation?.createdAt === message.createdAt && !message.uiBlocks && !message.attachments && !message.images) {
+      return message.id
+    }
+  })
+  const settingsReady = useSettingsHydrationStore(state => state.status === 'ready')
+  const hasChatModel = React.useMemo(() => Boolean(findGroupedChatModel(collectGroupedChatModels(aiModelList), primaryModel)), [aiModelList, primaryModel])
   const {
-    loading,
-    setLinkedResource: setChatLinkedResource,
-    setLinkedResourcePreview,
-    linkedResourcePreview,
-    onboardingPromptDraft,
-    setOnboardingPromptDraft,
-    pendingQuote,
-    setPendingQuote,
-    clearPendingQuote,
-    editorSelectionQuote,
-    clearEditorSelectionQuote,
-    agentState,
-    isTemporaryConversation,
-    mobileActiveContexts,
-  } = useChatStore()
+    loading, setLinkedResource: setChatLinkedResource, setLinkedResourcePreview, linkedResourcePreview,
+    canvasPromptDraft, setCanvasPromptDraft, pendingQuote, setPendingQuote, clearPendingQuote,
+    editorSelectionQuote, clearEditorSelectionQuote, isTemporaryConversation, currentConversationId,
+    placeholderSequence, mobileActiveContexts,
+  } = useChatStore(useShallow(state => ({
+    loading: state.loading,
+    setLinkedResource: state.setLinkedResource,
+    setLinkedResourcePreview: state.setLinkedResourcePreview,
+    linkedResourcePreview: state.linkedResourcePreview,
+    canvasPromptDraft: state.canvasPromptDraft,
+    setCanvasPromptDraft: state.setCanvasPromptDraft,
+    pendingQuote: state.pendingQuote,
+    setPendingQuote: state.setPendingQuote,
+    clearPendingQuote: state.clearPendingQuote,
+    editorSelectionQuote: state.editorSelectionQuote,
+    clearEditorSelectionQuote: state.clearEditorSelectionQuote,
+    isTemporaryConversation: state.isTemporaryConversation,
+    currentConversationId: state.currentConversationId,
+    placeholderSequence: state.placeholderSequence,
+    mobileActiveContexts: state.mobileActiveContexts,
+  })))
+  const agentState = useChatStore(useShallow(state => ({
+    isRunning: state.agentState.isRunning,
+    currentThought: state.agentState.currentThought,
+    completedSteps: state.agentState.completedSteps,
+    toolCalls: state.agentState.toolCalls,
+    pendingConfirmation: state.agentState.pendingConfirmation,
+  })))
+  const showModelSetup = settingsReady && !hasChatModel && !loading
   const {
     activeFilePath,
     activeTabId,
     currentArticle,
     openTabs,
-  } = useArticleStore()
+  } = useArticleStore(useShallow(state => ({
+    activeFilePath: state.activeFilePath,
+    activeTabId: state.activeTabId,
+    currentArticle: state.currentArticle,
+    openTabs: state.openTabs,
+  })))
   const isMobile = useIsMobile()
-  const [lockedKeys, setLockedKeys] = useState<string[]>([])
+  const [lockedKeys, setLockedKeys] = useState<string[]>(draft?.locks ?? [])
   const [autoLinkRevision, setAutoLinkRevision] = useState(0)
   const lockedKeysRef = useRef(lockedKeys)
-  lockedKeysRef.current = lockedKeys
   const [lockedBrowserPages, setLockedBrowserPages] = useState<{
     id: string
     url: string
     name: string
     context: string
   }[]>([])
-  const activeBrowserTab = !isMobile
+  const activeBrowserTab = autoLinkOpenContent && !isMobile
     ? openTabs.find(tab => tab.id === activeTabId && tab.kind === 'browser' && tab.url)
     : undefined
   const browserPageKey = activeBrowserTab ? `${activeBrowserTab.id}:${activeBrowserTab.url}` : ''
@@ -179,6 +277,7 @@ export const ChatInput = React.memo(function ChatInput() {
     ? openTabs.find(tab => tab.id === activeTabId)?.path || activeFilePath
     : ''
   const activeContextPaths = React.useMemo(() => {
+    if (!autoLinkOpenContent) return []
     if (!isMobile) {
       return activeDesktopTabPath
         && !activeDesktopTabPath.startsWith('blank://')
@@ -192,31 +291,42 @@ export const ChatInput = React.memo(function ChatInput() {
       mobileActiveContexts.markId === null ? null : getRecordTabPath(mobileActiveContexts.markId),
       mobileActiveContexts.canvasId ? getCanvasTabPath(mobileActiveContexts.canvasId) : null,
     ].filter((path): path is string => Boolean(path))
-  }, [activeDesktopTabPath, isMobile, mobileActiveContexts])
-  const contextualActiveFilePath = !isMobile || mobileActiveContexts.articlePath
+  }, [activeDesktopTabPath, autoLinkOpenContent, isMobile, mobileActiveContexts])
+  const contextualActiveFilePath = autoLinkOpenContent && (!isMobile || mobileActiveContexts.articlePath)
     ? activeFilePath
     : ''
   const contextualCurrentArticle = contextualActiveFilePath ? currentArticle : ''
   const storedCanvasSelectionContext = useCanvasStore(state => state.selectionContext)
-  const [lockedCanvasContext, setLockedCanvasContext] = useState<CanvasSelectionContext | null>(null)
-  const canvasSelectionContext = lockedCanvasContext || (!isMobile || mobileActiveContexts.canvasId
+  const [lockedCanvasContext, setLockedCanvasContext] = useState<CanvasSelectionContext | null>(draft?.canvas ?? null)
+  const canvasSelectionContext = lockedCanvasContext || (autoLinkOpenContent && (!isMobile || mobileActiveContexts.canvasId)
     ? storedCanvasSelectionContext
     : null)
   const setCanvasSelectionContext = useCanvasStore(state => state.setSelectionContext)
   const [isComposing, setIsComposing] = useState(false)
+  const [voiceActive, setVoiceActive] = useState(false)
+  const [voicePreview, setVoicePreview] = useState<{ base: string; value: string } | null>(null)
   const t = useTranslations()
-  const defaultPlaceholder = t('record.chat.input.placeholder.default')
+  const tGuide = useTranslations('article.emptyState.onboarding.agentPrompt')
+  const onboardingAttempt = useDesktopOnboardingStore(state =>
+    state.attempt?.step === 'ai-polish' ? state.attempt : null,
+  )
+  const placeholderKey = CHAT_PLACEHOLDERS[placeholderSequence % CHAT_PLACEHOLDERS.length]
+  const defaultPlaceholder = t(`record.chat.input.placeholder.${placeholderKey}`)
   const pendingPlaceholder = t('record.chat.input.placeholder.pending')
   const approvalPlaceholder = t('record.chat.input.placeholder.approval')
   const [inputHistory, setInputHistory] = useLocalStorage<string[]>('chat-input-history', [])
   const [historyIndex, setHistoryIndex] = useState(-1)
   const [tempInput, setTempInput] = useState('')
   const [linkedResource, setLinkedResource] = useState<LinkedResource | null>(null)
+  const autoLinkedResourceRef = useRef<LinkedResource | null>(null)
   const linkedResourceRef = useRef(linkedResource)
-  linkedResourceRef.current = linkedResource
+  React.useLayoutEffect(() => {
+    linkedResourceRef.current = linkedResource
+    lockedKeysRef.current = lockedKeys
+  }, [linkedResource, lockedKeys])
   const dismissedNotePathRef = useRef<string | null>(null)
-  const [attachedImages, setAttachedImages] = useState<ImageAttachment[]>([])
-  const [fileAttachments, setFileAttachments] = useState<RuntimeChatAttachment[]>([])
+  const [attachedImages, setAttachedImages] = useState<ImageAttachment[]>(draft?.images ?? [])
+  const [fileAttachments, setFileAttachments] = useState<RuntimeChatAttachment[]>(draft?.files ?? [])
   const [pendingFolderAttachments, setPendingFolderAttachments] = useState(0)
   const [contextUsageLinkedContent, setContextUsageLinkedContent] = useState('')
   const [isImageDragOver, setIsImageDragOver] = useState(false)
@@ -225,23 +335,53 @@ export const ChatInput = React.memo(function ChatInput() {
     start: number
     query: string
   } | null>(null)
-  const [selectedSkills, setSelectedSkills] = useState<SkillMetadata[]>([])
+  const [selectedSkills, setSelectedSkills] = useState<SkillMetadata[]>(draft?.skills ?? [])
   const [activeTabContexts, setActiveTabContexts] = useState<MentionedContext[]>([])
-  const [mentionedContexts, setMentionedContexts] = useState<MentionedContext[]>([])
+  const [mentionedContexts, setMentionedContexts] = useState<(MentionedContext & { searchDraft?: string })[]>(draft?.mentions ?? [])
+  const [pluginRefs, setPluginRefs] = useState<PluginReference[]>([])
+  const [pluginSearch, setPluginSearch] = useState<{ provider: PluginService; cursor: number } | null>(null)
+  if (useInputsChanged([workspacePath, currentConversationId, isTemporaryConversation])) {
+    setPluginSearch(null)
+    setPluginRefs([])
+  }
+  const searchDraft = JSON.stringify([workspacePath, currentConversationId, isTemporaryConversation, placeholderSequence])
+  // A result explicitly added to one draft shouldn't follow a conversation switch.
+  if (useInputsChanged([searchDraft, mentionedContexts], true)) {
+    const expired = mentionedContexts.filter(context => context.searchDraft && context.searchDraft !== searchDraft)
+    if (expired.length) {
+      const keys = new Set(expired.map(getMentionedContextKey))
+      setMentionedContexts(mentionedContexts.filter(context => !expired.includes(context)))
+      setLockedKeys(current => current.filter(key => !keys.has(key)))
+    }
+  }
   const chatSendRef = useRef<ChatSendHandle | null>(null)
   const composerMenuRef = useRef<ChatComposerMenuHandle>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
   const isMobileDevice_ = isMobileDevice()
   const imageDragDepthRef = useRef(0)
-  const onboardingAgentPromptArmedRef = useRef(false)
-  const onboardingTypingTimerRefs = useRef<number[]>([])
   const maxImageSizeLabel = formatFileSize(MAX_IMAGE_ATTACHMENT_SIZE_BYTES)
-  const [lockedQuote, setLockedQuote] = useState<PendingQuote | null>(null)
-  const activeQuote = lockedQuote || pendingQuote || editorSelectionQuote
+  const [lockedQuote, setLockedQuote] = useState<PendingQuote | null>(draft?.quote ?? null)
+  // The composer key remains stable when the first send assigns a database ID.
+  const draftKey = useChatStore(mobileComposerKey)
+  React.useLayoutEffect(() => {
+    if (!drafts || isTemporaryConversation) return
+    if (text || attachedImages.length || fileAttachments.length || selectedSkills.length
+      || mentionedContexts.length || lockedKeys.length || lockedQuote || lockedCanvasContext) {
+      drafts.set(draftKey, {
+        text, images: attachedImages, files: fileAttachments, skills: selectedSkills,
+        mentions: mentionedContexts, locks: lockedKeys, quote: lockedQuote, canvas: lockedCanvasContext,
+      })
+    } else {
+      drafts.delete(draftKey)
+    }
+  }, [drafts, draftKey, isTemporaryConversation, text, attachedImages, fileAttachments,
+    selectedSkills, mentionedContexts, lockedKeys, lockedQuote, lockedCanvasContext])
+
+  const activeQuote = lockedQuote || pendingQuote || (autoLinkOpenContent ? editorSelectionQuote : null)
   const visibleActiveTabContexts = React.useMemo(
     () => activeTabContexts.filter(context => {
-      if (context.kind === 'record') {
+      if (context.kind === 'record' || context.kind === 'conversation') {
         return activeQuote?.articlePath !== context.record.articlePath
       }
       if (context.kind === 'canvas') {
@@ -270,7 +410,7 @@ export const ChatInput = React.memo(function ChatInput() {
           )
         )
       }
-      if (context.kind === 'record') {
+      if (context.kind === 'record' || context.kind === 'conversation') {
         return activeQuote?.articlePath !== context.record.articlePath
       }
       return canvasSelectionContext?.canvasId !== context.canvas.canvasId
@@ -294,7 +434,7 @@ export const ChatInput = React.memo(function ChatInput() {
       if (context.kind === 'file') {
         keys.add(`file:${context.file.path}`)
         keys.add(`file:${context.file.relativePath}`)
-      } else if (context.kind === 'record') {
+      } else if (context.kind === 'record' || context.kind === 'conversation') {
         keys.add(context.record.articlePath)
       } else {
         keys.add(`canvas:${context.canvas.canvasId}`)
@@ -352,7 +492,7 @@ export const ChatInput = React.memo(function ChatInput() {
     contextUsageAgentRuntime,
     canvasSelectionContext ? JSON.stringify(canvasSelectionContext) : '',
     ...visibleActiveTabContexts.map(context => {
-      if (context.kind === 'record') return context.record.fullContent
+      if (context.kind === 'record' || context.kind === 'conversation') return context.record.fullContent
       if (context.kind === 'canvas') return JSON.stringify(context.canvas)
       return `${context.file.name}\n${context.file.relativePath}`
     }),
@@ -360,7 +500,7 @@ export const ChatInput = React.memo(function ChatInput() {
       if (context.kind === 'file') {
         return `${context.file.name}\n${context.file.relativePath}`
       }
-      if (context.kind === 'record') {
+      if (context.kind === 'record' || context.kind === 'conversation') {
         return context.record.fullContent
       }
       return JSON.stringify(context.canvas)
@@ -419,19 +559,24 @@ export const ChatInput = React.memo(function ChatInput() {
     }
   }, [contextUsageLinkedResourceIsActiveFile, linkedResource])
 
-  const applyTypedText = useCallback((value: string) => {
-    setText(value)
+  const composerValue = voiceActive && voicePreview?.base === text ? voicePreview.value : text
+  React.useLayoutEffect(() => {
+    if (textareaRef.current) resizeComposer(textareaRef.current)
+  }, [composerValue])
 
+  useEffect(() => {
     const textarea = textareaRef.current
-    if (!textarea) {
-      return
-    }
-    window.requestAnimationFrame(() => {
-      textarea.style.height = 'auto'
-      const newHeight = Math.min(textarea.scrollHeight, 240)
-      textarea.style.height = `${newHeight}px`
+    if (!isMobile || !textarea) return
+    // Rotation and split view change line wrapping even for an unchanged draft.
+    let width = textarea.clientWidth
+    const observer = new ResizeObserver(() => {
+      if (width === textarea.clientWidth) return
+      width = textarea.clientWidth
+      resizeComposer(textarea)
     })
-  }, [])
+    observer.observe(textarea)
+    return () => observer.disconnect()
+  }, [isMobile])
 
   function handleComposerTextChange(event: React.ChangeEvent<HTMLTextAreaElement>) {
     const nextText = event.target.value
@@ -441,7 +586,7 @@ export const ChatInput = React.memo(function ChatInput() {
     const isTriggerBoundary = cursor === 1 || /\s/.test(previousCharacter || '')
 
     if ((trigger === '/' || trigger === '@') && isTriggerBoundary) {
-      applyTypedText(nextText)
+      setText(nextText)
       setComposerMenu({
         mode: trigger === '/' ? 'command' : 'resource',
         start: cursor - 1,
@@ -464,10 +609,6 @@ export const ChatInput = React.memo(function ChatInput() {
     }
 
     setText(nextText)
-    const textarea = event.target
-    textarea.style.height = 'auto'
-    const newHeight = Math.min(textarea.scrollHeight, 240)
-    textarea.style.height = `${newHeight}px`
   }
 
   function openComposerMenu(mode: 'resource' | 'skill') {
@@ -477,7 +618,7 @@ export const ChatInput = React.memo(function ChatInput() {
     const trigger = mode === 'resource' ? '@' : '/'
     const nextText = `${text.slice(0, start)}${prefix}${trigger}${text.slice(start)}`
     const triggerStart = start + prefix.length
-    applyTypedText(nextText)
+    setText(nextText)
     setComposerMenu({ mode, start: triggerStart, query: '' })
     window.requestAnimationFrame(() => {
       textareaRef.current?.focus()
@@ -490,18 +631,30 @@ export const ChatInput = React.memo(function ChatInput() {
     window.requestAnimationFrame(() => textareaRef.current?.focus())
   }
 
-  function replaceComposerMenuToken(replacement = '') {
+  function consumeComposerMenuToken(replacement = '') {
     if (!composerMenu) return
 
     const tokenEnd = composerMenu.start + composerMenu.query.length + 1
     const nextText = `${text.slice(0, composerMenu.start)}${replacement}${text.slice(tokenEnd)}`
     const nextCursor = composerMenu.start + replacement.length
-    applyTypedText(nextText)
+    setText(nextText)
     setComposerMenu(null)
+    return nextCursor
+  }
+
+  function replaceComposerMenuToken(replacement = '') {
+    const nextCursor = consumeComposerMenuToken(replacement)
+    if (nextCursor === undefined) return
     window.requestAnimationFrame(() => {
       textareaRef.current?.focus()
       textareaRef.current?.setSelectionRange(nextCursor, nextCursor)
     })
+  }
+
+  function openPluginSearch(provider: PluginService) {
+    if (!currentService(provider)) return
+    const cursor = consumeComposerMenuToken()
+    if (cursor !== undefined) setPluginSearch({ provider, cursor })
   }
 
   function createRecordQuote(mark: Mark): MentionedRecord {
@@ -549,6 +702,49 @@ export const ChatInput = React.memo(function ChatInput() {
       })),
     }
   }
+
+  function addMention(context: MentionedContext, draft?: string) {
+    const key = getMentionedContextKey(context)
+    const next = draft ? { ...context, searchDraft: draft } : context
+    setMentionedContexts(current => {
+      const index = current.findIndex(item => getMentionedContextKey(item) === key)
+      if (index === -1) return [...current, next]
+      // Two keywords can point at different excerpts of the same message.
+      if (context.kind !== 'conversation') return current
+      return current.map((item, i) => i === index ? next : item)
+    })
+  }
+
+  useEffect(() => {
+    const attach = ({ source, accept }: Events['search-add-context']) => {
+      const chat = useChatStore.getState()
+      if (currentArchivedConversation(chat) || chat.currentConversationId !== currentConversationId
+        || chat.isTemporaryConversation !== isTemporaryConversation || chat.placeholderSequence !== placeholderSequence
+        || useSettingStore.getState().workspacePath !== workspacePath) return
+      if (source.kind === 'file') {
+        if (!associatedComposerItemKeys.has(`file:${source.file.relativePath}`) || activeQuote?.articlePath === source.file.relativePath) {
+          addMention(source, searchDraft)
+        }
+      } else if (source.kind === 'record') {
+        const record = createRecordQuote(source.mark)
+        if (!associatedComposerItemKeys.has(record.articlePath)) addMention({ kind: 'record', record }, searchDraft)
+      } else if (source.kind === 'canvas') {
+        if (!associatedComposerItemKeys.has(`canvas:${source.project.id}`)) {
+          addMention({ kind: 'canvas', canvas: createCanvasContext(source.project) }, searchDraft)
+        }
+      } else {
+        addMention({ kind: 'conversation', record: {
+          articlePath: source.key, fileName: source.title, quote: source.excerpt, fullContent: source.excerpt,
+          startLine: -1, endLine: -1, from: -1, to: -1,
+        } }, searchDraft)
+      }
+      accept()
+      window.requestAnimationFrame(() => textareaRef.current?.focus())
+    }
+    emitter.on('search-add-context', attach)
+    return () => emitter.off('search-add-context', attach)
+  }, [associatedComposerItemKeys, activeQuote?.articlePath, searchDraft, currentConversationId,
+    isTemporaryConversation, placeholderSequence, workspacePath, t])
 
   // 添加输入到历史记录
   function addToHistory(input: string) {
@@ -1219,9 +1415,10 @@ export const ChatInput = React.memo(function ChatInput() {
 
   // 处理发送后的清理工作
   function handleSent() {
-    if (onboardingAgentPromptArmedRef.current) {
-      onboardingAgentPromptArmedRef.current = false
-      emitter.emit('onboarding-step-complete', { step: 'ai-polish' })
+    setPluginRefs([])
+    if (mobileApp) {
+      mobileHaptic('selection')
+      emitter.emit('mobile-chat-follow')
     }
     addToHistory(text)
     setText('')
@@ -1235,10 +1432,6 @@ export const ChatInput = React.memo(function ChatInput() {
     if (isMobileDevice_ && !lockedQuote) {
       clearEditorSelectionQuote()
     }
-    const textarea = document.querySelector('textarea')
-    if (textarea) {
-      textarea.style.height = 'auto'
-    }
   }
 
   useEffect(() => {
@@ -1247,11 +1440,15 @@ export const ChatInput = React.memo(function ChatInput() {
     })
     emitter.on('fileSelected', (event: unknown) => {
       setLockedKeys(current => current.filter(key => !key.startsWith('resource:')))
+      autoLinkedResourceRef.current = null
+      setLinkedResourcePreview(null)
       setLinkedResource(event as MarkdownFile)
       setChatLinkedResource(event as MarkdownFile)
     })
     emitter.on('folderSelected', (event: unknown) => {
       setLockedKeys(current => current.filter(key => !key.startsWith('resource:')))
+      autoLinkedResourceRef.current = null
+      setLinkedResourcePreview(null)
       setLinkedResource(event as LinkedFolder)
       setChatLinkedResource(event as LinkedFolder)
     })
@@ -1271,8 +1468,6 @@ export const ChatInput = React.memo(function ChatInput() {
       chatSendRef.current?.sendPrompt(prompt)
     })
     return () => {
-      onboardingTypingTimerRefs.current.forEach((timerId) => window.clearTimeout(timerId))
-      onboardingTypingTimerRefs.current = []
       emitter.off('revertChat')
       emitter.off('fileSelected')
       emitter.off('folderSelected')
@@ -1280,33 +1475,32 @@ export const ChatInput = React.memo(function ChatInput() {
       emitter.off('quick-prompt-insert')
       emitter.off('quick-prompt-send')
     }
-  }, [setPendingQuote])
+  }, [setPendingQuote, setText])
+
+  if (useInputsChanged([canvasPromptDraft, mobileApp], true) && canvasPromptDraft) {
+    setOnboardingDraft(null)
+    setTextValue(mobileApp ? canvasPromptDraft : '')
+  }
 
   useEffect(() => {
-    if (!onboardingPromptDraft) {
+    if (!canvasPromptDraft) return
+    onboardingDraftRef.current = null
+    if (mobileApp) {
+      setCanvasPromptDraft(null)
       return
     }
 
-    onboardingAgentPromptArmedRef.current = true
-    onboardingTypingTimerRefs.current.forEach((timerId) => window.clearTimeout(timerId))
-    onboardingTypingTimerRefs.current = []
-    setText('')
-    setTimeout(() => {
-      textareaRef.current?.focus()
-    }, 50)
-
-    const frames = buildTypingFrames(onboardingPromptDraft, 2)
-    frames.forEach((frame, index) => {
-      const timerId = window.setTimeout(() => {
-        applyTypedText(frame)
-        if (index === frames.length - 1) {
-          onboardingTypingTimerRefs.current = []
-          setOnboardingPromptDraft(null)
-        }
-      }, 160 + index * 42)
-      onboardingTypingTimerRefs.current.push(timerId)
-    })
-  }, [applyTypedText, onboardingPromptDraft, setOnboardingPromptDraft])
+    const focus = window.setTimeout(() => textareaRef.current?.focus(), 50)
+    const frames = buildTypingFrames(canvasPromptDraft, 2)
+    const timers = frames.map((frame, index) => window.setTimeout(() => {
+      setText(frame)
+      if (index === frames.length - 1) setCanvasPromptDraft(null)
+    }, 160 + index * 42))
+    return () => {
+      window.clearTimeout(focus)
+      timers.forEach(timer => window.clearTimeout(timer))
+    }
+  }, [canvasPromptDraft, mobileApp, setCanvasPromptDraft, setText])
 
   // 生成文件的行号预览（用于 AI 对话）
   async function generateFilePreview(filePath: string, isCustom: boolean, preferEditorContent: boolean = false): Promise<string> {
@@ -1417,15 +1611,15 @@ ${previewLines.join('\n')}
         const canvasId = getCanvasIdFromTabPath(contextPath)
         if (canvasId !== null) {
           const canvasStore = useCanvasStore.getState()
-          const project = canvasStore.projects.find(item => item.id === canvasId)
-            || await canvasStore.openProject(canvasId)
-          if (project) {
-            const latestDocument = useCanvasStore.getState().documents[canvasId]
+          const summary = canvasStore.projects.find(item => item.id === canvasId)
+          const project = summary?.document ? summary : await getCanvasProject(canvasId, { includeHistory: false })
+          const document = useCanvasStore.getState().documents[canvasId] ?? project?.document
+          if (project && !project.deletedAt && document) {
             nextActiveContexts.push({
               kind: 'canvas',
               canvas: createCanvasContext({
                 ...project,
-                document: latestDocument || project.document,
+                document,
               }),
             })
           }
@@ -1469,9 +1663,11 @@ ${previewLines.join('\n')}
       if (cancelled) return
       const locked = new Set(lockedKeysRef.current)
       const currentResource = linkedResourceRef.current
-      const preserveLockedResource = Boolean(currentResource && locked.has(getLinkedResourceContextKey(currentResource)))
+      const preserveResource = currentResource && (
+        currentResource !== autoLinkedResourceRef.current || locked.has(getLinkedResourceContextKey(currentResource))
+      )
       if (
-        preserveLockedResource
+        preserveResource
         && nextLinkedResource
         && !isLinkedFolder(nextLinkedResource)
         && nextLinkedResource.path !== currentResource?.path
@@ -1483,10 +1679,13 @@ ${previewLines.join('\n')}
         const retainedKeys = new Set(retained.map(getMentionedContextKey))
         return [...retained, ...nextActiveContexts.filter(context => !retainedKeys.has(getMentionedContextKey(context)))]
       })
-      if (!isMobile && !noteContextPath) return
-      if (preserveLockedResource) return
-      if (!isMobile && noteContextPath === dismissedNotePathRef.current) return
-      if (!isMobile) dismissedNotePathRef.current = null
+      if (!autoLinkOpenContent) dismissedNotePathRef.current = null
+      if (preserveResource) return
+      if (autoLinkOpenContent && !isMobile) {
+        if (!noteContextPath || noteContextPath === dismissedNotePathRef.current) return
+        dismissedNotePathRef.current = null
+      }
+      autoLinkedResourceRef.current = nextLinkedResource
       setLinkedResource(nextLinkedResource)
       setChatLinkedResource(nextLinkedResource)
       setLinkedResourcePreview(nextLinkedResourcePreview)
@@ -1496,16 +1695,99 @@ ${previewLines.join('\n')}
     return () => {
       cancelled = true
     }
-  }, [activeContextPaths, autoLinkRevision, isMobile, setChatLinkedResource, setLinkedResourcePreview])
+  }, [activeContextPaths, autoLinkOpenContent, autoLinkRevision, isMobile, setChatLinkedResource, setLinkedResourcePreview])
+
+  const onboardingPrompt = onboardingAttempt ? tGuide('intro', { path: onboardingAttempt.notePath }) : ''
+  const isOnboardingNoteActive = Boolean(onboardingAttempt && activeFilePath === onboardingAttempt.notePath)
+  const hasOnboardingContextConflict = Boolean(
+    canvasPromptDraft || pendingFolderAttachments || attachedImages.length || fileAttachments.length
+    || activeQuote || canvasSelectionContext || selectedSkills.length || visibleMentionedContexts.length
+    || visibleBrowserPages.length
+    || (linkedResource && (isLinkedFolder(linkedResource) || linkedResource.relativePath !== onboardingAttempt?.notePath))
+    || visibleActiveTabContexts.some(context => context.kind !== 'file' || context.file.relativePath !== onboardingAttempt?.notePath),
+  )
+
+  useEffect(() => {
+    if (onboardingDraft && (onboardingDraft.attemptId !== onboardingAttempt?.id
+      || !isOnboardingNoteActive || hasOnboardingContextConflict)) {
+      if (onboardingDraftRef.current === onboardingDraft) {
+        prefilledOnboardingAttempt.current = null
+        setText('')
+      }
+      return
+    }
+    if (isMobileDevice_ || !onboardingAttempt || !isOnboardingNoteActive || !hasChatModel || loading
+      || text.length > 0 || hasOnboardingContextConflict || isComposing) return
+    const attemptId = onboardingAttempt.id
+    if (prefilledOnboardingAttempt.current === attemptId && retryOnboardingAttempt !== attemptId) return
+
+    prefilledOnboardingAttempt.current = attemptId
+    setRetryOnboardingAttempt(null)
+    const draft = { attemptId, prompt: onboardingPrompt }
+    onboardingDraftRef.current = draft
+    setOnboardingDraft(draft)
+    setTextValue(draft.prompt)
+  }, [hasChatModel, hasOnboardingContextConflict, isComposing, isMobileDevice_, isOnboardingNoteActive,
+    loading, onboardingAttempt, onboardingDraft, onboardingPrompt, retryOnboardingAttempt, setText, text])
+
+  const guidedSend = onboardingAttempt && onboardingDraft?.attemptId === onboardingAttempt.id
+    && isOnboardingNoteActive && !hasOnboardingContextConflict && text === onboardingDraft.prompt
+    ? {
+        attempt: onboardingAttempt,
+        onSent: () => {
+          if (onboardingDraftRef.current !== onboardingDraft) return
+          addToHistory(onboardingDraft.prompt)
+          setText('')
+        },
+        onFailure: (reason: 'unavailable' | 'retry') => {
+          if (useDesktopOnboardingStore.getState().attempt?.id !== onboardingAttempt.id) return
+          if (reason === 'retry') setRetryOnboardingAttempt(onboardingAttempt.id)
+          toast({ description: tGuide(reason) })
+        },
+      }
+    : onboardingDraft ? null : undefined
+
+  if (archivedConversation) {
+    return (
+      <footer className="w-full shrink-0 border-t bg-muted/30 px-3 py-2">
+        {loading && <AgentPendingMessageList />}
+        <div className="flex flex-wrap items-center gap-2">
+          <Archive className="size-4 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 text-sm text-muted-foreground">{t('record.chat.history.archiveNotice')}</span>
+          {loading && <ChatSend inputValue="" dockStyle={isMobile} />}
+          <ConversationActions key={archivedConversation.syncId} conversation={archivedConversation} />
+        </div>
+      </footer>
+    )
+  }
 
   return (
     <footer
-      id="onboarding-target-chat-input"
       className={cn(
         "relative flex w-full flex-col items-center justify-between",
-        isMobile ? "px-2 pb-1 pt-0" : "p-1"
+        isMobile ? "min-h-0 px-2 pb-1 pt-0" : "p-1"
       )}
     >
+      {savedTaskId && primaryModel && !voiceActive && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="mb-2 self-start pointer-coarse:h-11"
+          onClick={() => chatSendRef.current?.runSavedTask(savedTaskId)}
+        >
+          <Play />
+          {t('record.chat.history.runSavedTask')}
+        </Button>
+      )}
+      {showModelSetup && (
+        <div className="flex w-full flex-wrap items-center justify-between gap-x-3 gap-y-1 px-2 pb-1">
+          <p className="text-xs text-muted-foreground">{t('initialSetup.model.chatHint')}</p>
+          <Button type="button" variant="outline" size="sm" onClick={() => void useInitialSetupStore.getState().openStep('model')}>
+            {t('initialSetup.model.chatAction')}
+          </Button>
+        </div>
+      )}
       {/* 移动端图片选择 */}
       {isMobileDevice_ && (
         <input
@@ -1523,6 +1805,8 @@ ${previewLines.join('\n')}
           isMobile
             ? "mobile-dock-surface gap-1 rounded-[1.35rem] p-1.5 transition-[background-color,border-color,transform] duration-200"
             : "gap-1 rounded-xl bg-background p-1 transition-colors",
+          !isMobile && !isImageDragOver && "dark:border-input dark:bg-third",
+          voiceActive && "rounded-[1.35rem] border-border/70 p-2 shadow-sm",
           isImageDragOver && (
             isMobile
               ? "border-primary/50 bg-[hsl(var(--component-active-bg))]"
@@ -1534,13 +1818,7 @@ ${previewLines.join('\n')}
         onDragLeave={handleImageDragLeave}
         onDrop={handleImageDrop}
       >
-        {loading && (
-          <ShineBorder
-            borderWidth={1}
-            duration={5}
-            shineColor={["#FF6B6B", "#4ECDC4", "#45B7D1", "#FFA07A"]}
-          />
-        )}
+        {loading && <ActivityShineBorder />}
         {isImageDragOver && (
           <div
             className={cn(
@@ -1559,45 +1837,55 @@ ${previewLines.join('\n')}
             </div>
           </div>
         )}
-        <PluginEmbeddedViews location="chat-input" compact />
-        <AgentPendingMessageList />
-        <ChatContextStrip
-          linkedResource={linkedResource}
-          activeTabContexts={visibleActiveTabContexts}
-          browserPages={visibleBrowserPages}
-          quoteData={activeQuote}
-          canvasContext={canvasSelectionContext}
-          selectedSkills={selectedSkills}
-          mentionedContexts={visibleMentionedContexts}
-          lockedKeys={lockedKeys}
-          onToggleLock={toggleContextLock}
-          onRemoveLinkedResource={removeLinkedFile}
-          onRemoveActiveTabContext={removeActiveTabContext}
-          onRemoveBrowserPage={removeBrowserPage}
-          onRemoveQuote={removeQuote}
-          onRemoveCanvas={removeCanvasContext}
-          onRemoveSkill={removeSkill}
-          onRemoveMentionedContext={removeMentionedContext}
-        />
-        <ImageAttachments images={attachedImages} onRemove={removeImage} />
-        <PendingFileAttachments attachments={fileAttachments} onRemove={removeFileAttachment} />
-        <div className="relative w-full flex items-start">
+        <div className={isMobile ? "chat-composer-context space-y-1 empty:hidden" : "contents"}>
+          <PluginEmbeddedViews location="chat-input" compact />
+          {!mobileApp && !isMobile && pluginRefs.length > 0 && (
+            <PluginReferences selected={pluginRefs} change={setPluginRefs} />
+          )}
+          <AgentPendingMessageList />
+          <ChatContextStrip
+            linkedResource={linkedResource}
+            activeTabContexts={visibleActiveTabContexts}
+            browserPages={visibleBrowserPages}
+            quoteData={activeQuote}
+            canvasContext={canvasSelectionContext}
+            selectedSkills={selectedSkills}
+            mentionedContexts={visibleMentionedContexts}
+            lockedKeys={lockedKeys}
+            onToggleLock={toggleContextLock}
+            onRemoveLinkedResource={removeLinkedFile}
+            onRemoveActiveTabContext={removeActiveTabContext}
+            onRemoveBrowserPage={removeBrowserPage}
+            onRemoveQuote={removeQuote}
+            onRemoveCanvas={removeCanvasContext}
+            onRemoveSkill={removeSkill}
+            onRemoveMentionedContext={removeMentionedContext}
+          />
+          <ImageAttachments images={attachedImages} onRemove={removeImage} />
+          <PendingFileAttachments attachments={fileAttachments} onRemove={removeFileAttachment} />
+        </div>
+        <div className={mobileApp ? "flex min-h-0 items-end" : isMobile ? "contents" : "relative w-full flex items-start"}>
           <Textarea
+            id="onboarding-chat-composer"
             ref={textareaRef}
             className={cn(
-              "relative flex-1 resize-none overflow-y-auto border-none p-2 shadow-none focus-visible:ring-0",
+              "relative resize-none overflow-y-auto border-none p-2 shadow-none focus-visible:ring-0",
               isMobile
-                ? "min-h-[40px] max-h-[220px] bg-transparent text-sm placeholder:text-sm"
-                : "min-h-[36px] max-h-[240px] text-xs placeholder:text-sm md:placeholder:text-sm md:text-sm"
+                ? "flex-initial min-h-[40px] max-h-[220px] rounded-none bg-transparent text-sm placeholder:text-sm disabled:bg-transparent dark:bg-transparent dark:disabled:bg-transparent"
+                : "flex-1 min-h-[36px] max-h-[240px] text-xs placeholder:text-sm md:placeholder:text-sm md:text-sm dark:bg-transparent dark:text-third-foreground"
             )}
             rows={1}
+            enterKeyHint={mobileApp ? 'enter' : undefined}
+            aria-label={t('record.chat.composerLabel')}
             disabled={!primaryModel}
-            value={text}
+            readOnly={voiceActive}
+            value={composerValue}
             onChange={handleComposerTextChange}
             placeholder={agentState.pendingConfirmation
               ? approvalPlaceholder
               : loading ? pendingPlaceholder : defaultPlaceholder}
             onKeyDown={(e) => {
+              if (voiceActive || isComposing || e.nativeEvent.isComposing || e.keyCode === 229) return
               const textarea = e.target as HTMLTextAreaElement
               const cursorPosition = textarea.selectionStart
               const isAtStart = cursorPosition === 0
@@ -1644,10 +1932,20 @@ ${previewLines.join('\n')}
                 }
               }
 
+              if (mobileApp && e.key === 'Enter') {
+                if ((e.metaKey || e.ctrlKey) && !e.shiftKey) {
+                  e.preventDefault()
+                  if (!e.repeat) chatSendRef.current?.sendChat()
+                }
+                return
+              }
+
               if (e.key === "Enter" && !isComposing && !e.shiftKey && e.keyCode === 13) {
                 e.preventDefault()
                 chatSendRef.current?.sendChat()
               }
+              // Mobile keyboards use arrow keys to move within multiline drafts.
+              if (isMobile) return
               if (e.key === "ArrowUp" && !isComposing) {
                 if (isAtStart) {
                   e.preventDefault()
@@ -1670,10 +1968,12 @@ ${previewLines.join('\n')}
               }
             }}
             onCompositionStart={() => setIsComposing(true)}
-            onCompositionEnd={() => setTimeout(() => {
-              setIsComposing(false)
-            }, 0)}
+            onCompositionEnd={() => {
+              if (mobileApp) setIsComposing(false)
+              else window.setTimeout(() => setIsComposing(false), 0)
+            }}
             onBlur={() => {
+              if (mobileApp) setIsComposing(false)
               window.requestAnimationFrame(() => {
                 if (document.activeElement !== textareaRef.current) {
                   setComposerMenu(null)
@@ -1682,10 +1982,23 @@ ${previewLines.join('\n')}
             }}
             onPaste={handlePaste}
           />
+          {mobileApp && !voiceActive && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="chat-dismiss-keyboard rounded-full text-muted-foreground"
+              aria-label={t('record.chat.hideKeyboard')}
+              onPointerDown={event => event.preventDefault()}
+              onClick={() => textareaRef.current?.blur()}
+            >
+              <KeyboardOff />
+            </Button>
+          )}
         </div>
         
-        <div className="flex justify-between items-center w-full">
-          <div className="flex min-w-0 flex-1 items-center gap-1">
+        <div data-chat-toolbar="" className="relative flex w-full shrink-0 items-center justify-between gap-2 pr-1">
+          <div inert={voiceActive} className={cn("flex min-w-0 flex-1 items-center gap-1", voiceActive && "invisible")}>
             <AttachmentAddMenu
               mobile={isMobile}
               disabled={!primaryModel}
@@ -1702,17 +2015,43 @@ ${previewLines.join('\n')}
                 <ChatToolsDrawer />
               </div>
             )}
+            <AgentPermissionModeSelect />
           </div>
-          <div className="flex shrink-0 items-center justify-end gap-2 pr-1">
+          <div inert={voiceActive} className={cn("flex shrink-0 items-center justify-end gap-2", voiceActive && "invisible")}>
             <ContextUsageIndicator
               currentUserInput={text}
               additionalContext={contextUsageAdditionalContext}
               imageCount={attachedImages.length}
             />
-            <AgentPermissionModeSelect />
+          </div>
+          <ChatVoiceInput
+            key={`${currentConversationId}-${isTemporaryConversation}`}
+            disabled={!primaryModel || isComposing}
+            sendDisabled={pendingFolderAttachments > 0 || onboardingDraft !== null}
+            onActiveChange={setVoiceActive}
+            draft={text}
+            onPreview={setVoicePreview}
+            textarea={textareaRef}
+            onChange={(value, send) => {
+              const chat = useChatStore.getState()
+              if (chat.currentConversationId !== currentConversationId || chat.isTemporaryConversation !== isTemporaryConversation) return
+              const updateDraft = () => {
+                setComposerMenu(null)
+                setText(value)
+              }
+              if (!send || useSettingStore.getState().primaryModel !== primaryModel) return updateDraft()
+              // ChatSend snapshots its current props, including attachments and draft history.
+              flushSync(updateDraft)
+              chatSendRef.current?.sendChat()
+            }}
+          />
+          <div inert={voiceActive} className={cn("flex shrink-0 items-center", voiceActive && "invisible")}>
             <ChatSend
               inputValue={text}
+              pluginRefs={pluginRefs}
+              guidedSend={guidedSend}
               preparingAttachments={pendingFolderAttachments > 0}
+              composing={mobileApp && isComposing}
               onSent={handleSent}
               linkedResource={linkedResource}
               attachedImages={attachedImages}
@@ -1730,7 +2069,7 @@ ${previewLines.join('\n')}
                 ...visibleActiveTabContexts,
                 ...visibleMentionedContexts,
               ].flatMap(context =>
-                context.kind === 'record' ? [context.record] : []
+                context.kind === 'record' || context.kind === 'conversation' ? [context.record] : []
               )}
               mentionedCanvases={[
                 ...visibleActiveTabContexts,
@@ -1748,13 +2087,26 @@ ${previewLines.join('\n')}
         </div>
 
       </div>
+      {!mobileApp && !isMobile && pluginSearch && (
+        <PluginContextPicker
+          provider={pluginSearch.provider}
+          selected={pluginRefs}
+          change={setPluginRefs}
+          onClose={() => setPluginSearch(null)}
+          restoreFocus={() => {
+            textareaRef.current?.focus()
+            textareaRef.current?.setSelectionRange(pluginSearch.cursor, pluginSearch.cursor)
+          }}
+        />
+      )}
       <ChatComposerMenu
         ref={composerMenuRef}
         mode={composerMenu?.mode ?? null}
         query={composerMenu?.query ?? ''}
         excludedItemKeys={associatedComposerItemKeys}
-        onClose={closeComposerMenu}
+        onClose={() => setComposerMenu(null)}
         onCommandSelect={prompt => replaceComposerMenuToken(prompt)}
+        onProviderSelect={mobileApp || isMobile ? undefined : openPluginSearch}
         onFolderSelect={relativePath => { void handleMentionFolder(relativePath) }}
         onFileSelect={file => {
           const duplicatesLinkedFile = Boolean(
@@ -1763,39 +2115,21 @@ ${previewLines.join('\n')}
             && linkedResource.path === file.path
           )
           if (!duplicatesLinkedFile) {
-            const context: MentionedContext = { kind: 'file', file }
-            const key = getMentionedContextKey(context)
-            setMentionedContexts(current =>
-              current.some(selected => getMentionedContextKey(selected) === key)
-                ? current
-                : [...current, context]
-            )
+            addMention({ kind: 'file', file })
           }
           replaceComposerMenuToken()
         }}
         onRecordSelect={mark => {
           const record = createRecordQuote(mark)
           if (activeQuote?.articlePath !== record.articlePath) {
-            const context: MentionedContext = { kind: 'record', record }
-            const key = getMentionedContextKey(context)
-            setMentionedContexts(current =>
-              current.some(selected => getMentionedContextKey(selected) === key)
-                ? current
-                : [...current, context]
-            )
+            addMention({ kind: 'record', record })
           }
           replaceComposerMenuToken()
         }}
         onCanvasSelect={project => {
           const canvas = createCanvasContext(project)
           if (canvasSelectionContext?.canvasId !== canvas.canvasId) {
-            const context: MentionedContext = { kind: 'canvas', canvas }
-            const key = getMentionedContextKey(context)
-            setMentionedContexts(current =>
-              current.some(selected => getMentionedContextKey(selected) === key)
-                ? current
-                : [...current, context]
-            )
+            addMention({ kind: 'canvas', canvas })
           }
           replaceComposerMenuToken()
         }}

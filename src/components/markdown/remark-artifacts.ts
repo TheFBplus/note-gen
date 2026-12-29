@@ -26,34 +26,14 @@ function isPathBoundary(value: string | undefined): boolean {
   return value === undefined || !/[\p{L}\p{N}_/\\.%:-]/u.test(value)
 }
 
-/** Convert only recorded artifact paths before Markdown's normal URL sanitization. */
-export function remarkArtifacts({ targets, paths }: ArtifactRemarkOptions) {
-  const tokens = new Map(targets.map((target, index) => [target.absolutePath, `${ARTIFACT_LINK_PREFIX}${index}`]))
-  const exactAliases = new Map<string, string>()
-  const aliases = new Map<string, string | null>()
-  for (const [alias, absolutePath] of Object.entries(paths)) {
-    // Metadata holds native filenames. Encode '%' before URI parsing so a
-    // literal a%20b.pdf cannot collide with a b.pdf.
-    const normalized = parseChatArtifactHref(encodeURI(alias))
-    const token = tokens.get(absolutePath)
-    if (!token) continue
-    exactAliases.set(alias, token)
-    if (normalized) {
-      const key = pathIdentity(normalized)
-      aliases.set(key, aliases.has(key) && aliases.get(key) !== token ? null : token)
-    }
-  }
-  const getUrlToken = (path: string) => {
-    const normalized = parseChatArtifactHref(path)
-    return normalized ? aliases.get(pathIdentity(normalized)) : undefined
-  }
-  const getNativeToken = (path: string) => {
-    const exact = exactAliases.get(path)
-    if (exact) return exact
-    const normalized = parseChatArtifactHref(encodeURI(path))
-    return normalized ? aliases.get(pathIdentity(normalized)) : undefined
-  }
-  const textPaths = Object.keys(paths).sort((left, right) => right.length - left.length)
+export function linkMarkdownPaths(
+  paths: string[],
+  getNativeToken: (path: string) => string | null | undefined,
+  getUrlToken: (url: string) => string | null | undefined,
+  getLabel = (path: string) => path,
+  isBoundary = isPathBoundary,
+) {
+  const textPaths = [...paths].sort((left, right) => right.length - left.length)
 
   const linkText = (value: string): MarkdownNode[] => {
     const result: MarkdownNode[] = []
@@ -63,7 +43,7 @@ export function remarkArtifacts({ targets, paths }: ArtifactRemarkOptions) {
       for (const path of textPaths) {
         let index = value.indexOf(path, offset)
         while (index !== -1) {
-          if (isPathBoundary(value[index - 1]) && isPathBoundary(value[index + path.length])) {
+          if (isBoundary(value[index - 1]) && isBoundary(value[index + path.length])) {
             const token = getNativeToken(path)
             if (token && (!found || index < found.index)) found = { index, path, token }
             break
@@ -76,7 +56,7 @@ export function remarkArtifacts({ targets, paths }: ArtifactRemarkOptions) {
         break
       }
       if (found.index > offset) result.push({ type: 'text', value: value.slice(offset, found.index) })
-      result.push({ type: 'link', url: found.token, children: [{ type: 'text', value: found.path }] })
+      result.push({ type: 'link', url: found.token, children: [{ type: 'text', value: getLabel(found.path) }] })
       offset = found.index + found.path.length
     }
     return result
@@ -94,7 +74,7 @@ export function remarkArtifacts({ targets, paths }: ArtifactRemarkOptions) {
       node.children = node.children.flatMap(child => {
         if (child.type === 'inlineCode' && typeof child.value === 'string') {
           const token = getNativeToken(child.value)
-          return token ? [{ type: 'link', url: token, children: [{ type: 'text', value: child.value }] }] : [child]
+          return token ? [{ type: 'link', url: token, children: [{ type: 'text', value: getLabel(child.value) }] }] : [child]
         }
         if (child.type === 'text' && typeof child.value === 'string') return linkText(child.value)
         visit(child, depth + 1)
@@ -103,4 +83,31 @@ export function remarkArtifacts({ targets, paths }: ArtifactRemarkOptions) {
     }
     visit(tree)
   }
+}
+
+/** Convert only recorded artifact paths before Markdown's normal URL sanitization. */
+export function remarkArtifacts({ targets, paths }: ArtifactRemarkOptions) {
+  const tokens = new Map(targets.map((target, index) => [target.absolutePath, `${ARTIFACT_LINK_PREFIX}${index}`]))
+  const exactAliases = new Map<string, string>()
+  const aliases = new Map<string, string | null>()
+  for (const [alias, absolutePath] of Object.entries(paths)) {
+    // Encode '%' so a literal a%20b.pdf cannot collide with a b.pdf.
+    const normalized = parseChatArtifactHref(encodeURI(alias))
+    const token = tokens.get(absolutePath)
+    if (!token) continue
+    exactAliases.set(alias, token)
+    if (normalized) {
+      const key = pathIdentity(normalized)
+      aliases.set(key, aliases.has(key) && aliases.get(key) !== token ? null : token)
+    }
+  }
+  return linkMarkdownPaths(Object.keys(paths), path => {
+    const exact = exactAliases.get(path)
+    if (exact) return exact
+    const normalized = parseChatArtifactHref(encodeURI(path))
+    return normalized ? aliases.get(pathIdentity(normalized)) : undefined
+  }, url => {
+    const normalized = parseChatArtifactHref(url)
+    return normalized ? aliases.get(pathIdentity(normalized)) : undefined
+  })
 }

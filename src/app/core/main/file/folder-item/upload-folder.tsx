@@ -3,20 +3,23 @@ import { FolderUp, LoaderCircle } from 'lucide-react'
 import { useTranslations } from 'next-intl'
 import { ContextMenuItem } from '@/components/ui/enhanced-context-menu'
 import { toast } from '@/hooks/use-toast'
-import { uploadLocalLibraryFolder } from '@/lib/sync/remote-library'
+import { useManualFolderUpload } from '../use-manual-file-upload'
 import useArticleStore, { DirTree } from '@/stores/article'
 import { MobileMenuItem } from '../mobile-action-menu'
 import { computedParentPath } from '@/lib/path'
 import { getSyncConfiguration } from '../file-tree-action-policy'
 import { useSettingsDialogStore } from '@/stores/settings-dialog'
+import useSettingStore from '@/stores/setting'
 
 export function UploadFolder({ item, mobile = false }: { item: DirTree; mobile?: boolean }) {
   const t = useTranslations('article.file.context')
+  const uploadFolder = useManualFolderUpload()
   const [isUploading, setIsUploading] = useState(false)
+  const platform = useSettingStore(state => state.primaryBackupMethod)
   const { loadFileTree, loadRemoteSyncFiles, markFileRemote, setEntryLoading, setEntrySyncError } = useArticleStore()
 
   async function handleUploadFolder() {
-    if (isUploading || !item.isLocale || !item.isDirectory) return
+    if (platform === 'selfHosted' || isUploading || !item.isLocale || !item.isDirectory) return
     const sync = await getSyncConfiguration()
     if (!sync.configured) {
       toast({
@@ -37,14 +40,14 @@ export function UploadFolder({ item, mobile = false }: { item: DirTree; mobile?:
       duration: Infinity,
     })
     try {
-      const result = await uploadLocalLibraryFolder(folderPath, progress => {
+      const result = await uploadFolder(folderPath, progress => {
         if (progress.phase === 'uploaded' && progress.path && progress.sha) {
           markFileRemote(progress.path, progress.sha)
         }
         if (progress.path) {
           progressToast.update({
             title: t('uploadFolderProgress'),
-            description: `${progress.current}/${progress.total} · ${progress.path}`,
+            description: `${progress.completed ?? progress.current}/${progress.total} · ${progress.path}`,
             duration: Infinity,
           })
         }
@@ -55,6 +58,7 @@ export function UploadFolder({ item, mobile = false }: { item: DirTree; mobile?:
         title: t('uploadFolderSuccess'),
         description: t('uploadFolderResult', {
           uploaded: result.uploaded,
+          skipped: result.skipped,
           failed: result.failed.length,
         }),
         variant: result.failed.length > 0 ? 'destructive' : 'default',
@@ -73,6 +77,8 @@ export function UploadFolder({ item, mobile = false }: { item: DirTree; mobile?:
       setIsUploading(false)
     }
   }
+
+  if (platform === 'selfHosted') return null
 
   if (mobile) {
     return (

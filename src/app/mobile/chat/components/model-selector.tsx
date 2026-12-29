@@ -1,8 +1,10 @@
 "use client"
 
 import * as React from "react"
-import { useEffect, useState } from "react"
+import { useMemo, useState } from "react"
 import useSettingStore from "@/stores/setting"
+import { supportsNoteGenModels } from '@/app/model-config'
+import { useInitialSetupStore } from '@/stores/initial-setup'
 import useChatStore from "@/stores/chat"
 import { BotMessageSquare, BotOff, Check } from "lucide-react"
 import { useTranslations } from "next-intl"
@@ -12,6 +14,8 @@ import {
   DrawerContent,
   DrawerHeader,
   DrawerTitle,
+  DrawerTrigger,
+  DrawerClose,
 } from "@/components/ui/drawer"
 import { cn } from "@/lib/utils"
 import { toast } from "@/hooks/use-toast"
@@ -46,16 +50,14 @@ function ModelListContent({
                 key={item.model.id}
                 onClick={() => onSelect(item.model.id)}
                 className={cn(
-                  "w-full flex items-center justify-between gap-3 px-3 py-3 rounded-lg text-left transition-colors",
+                  "w-full flex items-center gap-3 px-3 py-3 text-sm font-medium rounded-lg text-left transition-colors",
                   isSelected ? "bg-accent" : "hover:bg-muted/50"
                 )}
               >
-                <div className="min-w-0 flex-1">
-                  <div className="font-medium text-sm truncate"><NoteGenModelLabel model={item.model.model} builtin={item.configKey === 'note-gen-free'} showFree /></div>
-                </div>
+                <NoteGenModelLabel model={item.model.model} builtin={item.configKey === 'note-gen-free'} showFree />
                 <div
                   className={cn(
-                    "flex items-center justify-center w-5 h-5 rounded border transition-colors shrink-0",
+                    "ml-auto flex items-center justify-center w-5 h-5 rounded border transition-colors shrink-0",
                     isSelected
                       ? "bg-primary border-primary text-primary-foreground"
                       : "border-muted-foreground/30"
@@ -73,9 +75,11 @@ function ModelListContent({
 }
 
 export function ModelSelector() {
-  const [groupedModels, setGroupedModels] = useState<GroupedChatModel[]>([])
+  const common = useTranslations('common')
   const [open, setOpen] = useState(false)
-  const { primaryModel, aiModelList, initSettingData } = useSettingStore()
+  const primaryModel = useSettingStore(state => state.primaryModel)
+  const aiModelList = useSettingStore(state => state.aiModelList)
+  const groupedModels = useMemo(() => collectGroupedChatModels(aiModelList), [aiModelList])
   const { loading, agentState } = useChatStore()
   const t = useTranslations('record.chat.input.modelSelect')
   const tTools = useTranslations('record.chat.input.toolsMenu')
@@ -105,14 +109,6 @@ export function ModelSelector() {
     }
   }
 
-  useEffect(() => {
-    initSettingData()
-  }, [])
-
-  useEffect(() => {
-    setGroupedModels(collectGroupedChatModels(aiModelList))
-  }, [aiModelList])
-
   const groupedByConfig = groupedModels.reduce((acc, item) => {
     if (!acc[item.configTitle]) {
       acc[item.configTitle] = []
@@ -134,37 +130,42 @@ export function ModelSelector() {
     : selectedDisplayName
 
   return (
-    <>
-      <ChatToolItem
-        icon={selectedModel ? BotMessageSquare : BotOff}
-        title={tTools('model.title')}
-        description={appliesNextTurn ? t('nextTurn', { model: selectedDisplayName }) : tTools('model.description')}
-        onClick={() => setOpen(true)}
-        value={
-          <span title={displayedModelLabel}>
-            {appliesNextTurn && `${agentState.activeModelName || agentState.activeModelId} → `}
-            {selectedDisplayName}
-          </span>
-        }
-      />
-
-      <Drawer open={open} onOpenChange={setOpen}>
-        <DrawerContent className="max-h-[70vh]">
-          <DrawerHeader>
-            <DrawerTitle>{t('tooltip')}</DrawerTitle>
-          </DrawerHeader>
-          <div className="min-w-0 overflow-x-hidden p-4">
-            <ModelListContent
-              groupedByConfig={groupedByConfig}
-              primaryModel={primaryModel}
-              onSelect={async (modelId) => {
-                await modelSelectChangeHandler(modelId)
-                setOpen(false)
-              }}
-            />
-          </div>
-        </DrawerContent>
-      </Drawer>
-    </>
+    <Drawer open={open} onOpenChange={setOpen}>
+      <DrawerTrigger asChild>
+        <ChatToolItem
+          icon={selectedModel ? BotMessageSquare : BotOff}
+          title={tTools('model.title')}
+          description={appliesNextTurn ? t('nextTurn', { model: selectedDisplayName }) : tTools('model.description')}
+          onClick={event => {
+            if (!supportsNoteGenModels() && !groupedModels.length) {
+              event.preventDefault()
+              void useInitialSetupStore.getState().openStep('model')
+            }
+          }}
+          value={
+            <span title={displayedModelLabel}>
+              {appliesNextTurn && `${agentState.activeModelName || agentState.activeModelId} → `}
+              {selectedDisplayName}
+            </span>
+          }
+        />
+      </DrawerTrigger>
+      <DrawerContent aria-describedby={undefined} className="max-h-[70vh]">
+        <DrawerHeader className="flex-row items-center gap-2 py-2">
+          <DrawerTitle className="min-w-0 flex-1 text-start">{t('tooltip')}</DrawerTitle>
+          <DrawerClose className="mobile-picker-done">{common('done')}</DrawerClose>
+        </DrawerHeader>
+        <div className="mobile-panel-end min-w-0 p-4">
+          <ModelListContent
+            groupedByConfig={groupedByConfig}
+            primaryModel={primaryModel}
+            onSelect={async (modelId) => {
+              await modelSelectChangeHandler(modelId)
+              setOpen(false)
+            }}
+          />
+        </div>
+      </DrawerContent>
+    </Drawer>
   )
 }

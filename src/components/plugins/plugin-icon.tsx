@@ -1,16 +1,21 @@
+import { createElement } from 'react'
 import {
   Bookmark, CalendarDays, ChartNoAxesCombined, FileInput, Files,
   FlaskConical, LayoutTemplate, Link, ListChecks, Puzzle, RefreshCw, Shuffle,
   Search, Plus, Minus, Trash2, Pencil, Copy, Check, X, FileText, Folder, FolderOpen,
   Star, Pin, Tag, Settings, MoreHorizontal, ArrowUp, ArrowDown, Download, Upload,
   ExternalLink, List, ListTodo, Table2, Columns3, Clock, BookOpen, Code, Sparkles,
-  Terminal, type LucideIcon,
+  ArrowLeft, ArrowRight, Library, FileQuestion, Terminal, Eye, ListFilter, Save, RotateCcw, type LucideIcon,
 } from 'lucide-react'
 
 // Keep supported icons explicit so plugin manifests cannot import arbitrary modules.
 const icons = new Map<string, LucideIcon>([
   ['bookmark', Bookmark],
   ['search', Search],
+  ['eye', Eye],
+  ['list-filter', ListFilter],
+  ['save', Save],
+  ['rotate-ccw', RotateCcw],
   ['plus', Plus],
   ['minus', Minus],
   ['trash-2', Trash2],
@@ -28,6 +33,10 @@ const icons = new Map<string, LucideIcon>([
   ['more-horizontal', MoreHorizontal],
   ['arrow-up', ArrowUp],
   ['arrow-down', ArrowDown],
+  ['arrow-left', ArrowLeft],
+  ['arrow-right', ArrowRight],
+  ['library', Library],
+  ['file-question', FileQuestion],
   ['download', Download],
   ['upload', Upload],
   ['external-link', ExternalLink],
@@ -61,6 +70,5 @@ export function PluginIcon({ name, ...props }: {
   className?: string
   'data-icon'?: 'inline-start' | 'inline-end'
 }) {
-  const Icon = getPluginIcon(name)
-  return <Icon aria-hidden="true" {...props} />
+  return createElement(getPluginIcon(name), { 'aria-hidden': true, ...props })
 }

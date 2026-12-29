@@ -1,5 +1,6 @@
 'use client'
 
+import { desktopShortcutBlocked } from '@/lib/desktop-keyboard'
 import { PluginEmbeddedView, useEmbeddedPluginViews } from '@/components/plugins/plugin-embedded-views'
 import { FileText, MessageSquareText, Search, FolderOpen, GripVertical, SlidersHorizontal } from 'lucide-react'
 import useArticleStore from '@/stores/article'
@@ -28,14 +29,15 @@ import {
 import { CSS } from '@dnd-kit/utilities'
 import useShortcutStore from '@/stores/shortcut'
 import useSettingStore from '@/stores/setting'
+import { useInitialSetupStore } from '@/stores/initial-setup'
 import { useSidebarStore } from '@/stores/sidebar'
-import { getActiveOnboardingStep, getNextOnboardingStep, isOnboardingComplete, type OnboardingProgress, type OnboardingStepId } from './onboarding-state'
+import { ONBOARDING_STEP_ORDER, type OnboardingProgress } from './onboarding-state'
+import { OnboardingChecklist } from './onboarding-checklist'
 import { createNewNoteFromEmptyState } from './empty-state-actions'
 import { Button } from '@/components/ui/button'
 import {
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from '@/components/ui/card'
@@ -163,32 +165,41 @@ interface ActionItem {
 interface EmptyStateProps {
   enableShortcuts?: boolean
   contextKey?: string
-  onboardingProgress: OnboardingProgress
-  activeOnboardingStep: OnboardingStepId | null
-  visibleOnboardingStep: OnboardingStepId | null
-  completedOnboardingStep: OnboardingStepId | null
-  onStartOnboardingStep: (step: OnboardingStepId) => void | Promise<void>
-  onContinueToNextStep: () => void | Promise<void>
+  revealOnboarding?: boolean
+  onDismissOnboardingReveal: () => void
+  onboardingProgress: OnboardingProgress | null
+  onboardingActionLabel: string
+  onboardingNotice?: string
+  onboardingBusy: boolean
+  onStartOnboardingStep: () => void | Promise<void>
   onResetOnboarding: () => void | Promise<void>
 }
 
 export function EmptyState({
   enableShortcuts = true,
   contextKey = '',
+  revealOnboarding = false,
+  onDismissOnboardingReveal,
   onboardingProgress,
-  activeOnboardingStep,
-  visibleOnboardingStep,
-  completedOnboardingStep,
+  onboardingActionLabel,
+  onboardingNotice,
+  onboardingBusy,
   onStartOnboardingStep,
-  onContinueToNextStep,
   onResetOnboarding,
 }: EmptyStateProps) {
   const { newFile } = useArticleStore()
   const { setLeftSidebarTab } = useSidebarStore()
   const t = useTranslations('article.emptyState')
+  const setupText = useTranslations('initialSetup')
   const { shortcuts } = useShortcutStore()
   const { setWorkspacePath } = useSettingStore()
-  const [textRecordShortcut, setTextRecordShortcut] = useState('')
+  const textRecordShortcut = shortcuts.find(s => s.key === 'quickRecordText')?.value
+    .replace('CommandOrControl', '⌘')
+    .replace('Command', '⌘')
+    .replace('Control', 'Ctrl')
+    .replace('Shift', '⇧')
+    .replace('Alt', '⌥')
+    .replace('+', ' ') ?? ''
   const [preferences, setPreferences] = useState(DEFAULT_NEW_TAB_PREFERENCES)
   const pluginPanels = useEmbeddedPluginViews('new-tab')
   const sensors = useSensors(
@@ -238,6 +249,7 @@ export function EmptyState({
   }
 
   const handleSectionVisibilityChange = (section: NewTabSectionId, checked: boolean) => {
+    if (section === 'onboarding') onDismissOnboardingReveal()
     const next = {
       ...preferences,
       visibility: { ...preferences.visibility, [section]: checked },
@@ -268,6 +280,8 @@ export function EmptyState({
   }
 
   const handleCreateNote = async () => {
+    const sidebar = useSidebarStore.getState()
+    if (!sidebar.leftSidebarVisible) await sidebar.toggleLeftSidebar()
     await createNewNoteFromEmptyState({
       setLeftSidebarTab,
       newFile,
@@ -278,8 +292,10 @@ export function EmptyState({
   useEffect(() => {
     if (!enableShortcuts) return
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.repeat || useInitialSetupStore.getState().visible) return
       // Cmd/Ctrl + N 创建笔记
-      if ((e.metaKey || e.ctrlKey) && e.key === 'n') {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === 'n') {
+        if (desktopShortcutBlocked(e)) return
         e.preventDefault()
         void handleCreateNote()
       }
@@ -290,20 +306,6 @@ export function EmptyState({
   }, [enableShortcuts, newFile, setLeftSidebarTab])
 
   // 读取文本记录快捷键
-  useEffect(() => {
-    const shortcut = shortcuts.find(s => s.key === 'quickRecordText')
-    if (shortcut) {
-      // 转换快捷键格式：CommandOrControl+Shift+T -> ⌘ ⇧ T
-      const formatted = shortcut.value
-        .replace('CommandOrControl', '⌘')
-        .replace('Command', '⌘')
-        .replace('Control', 'Ctrl')
-        .replace('Shift', '⇧')
-        .replace('Alt', '⌥')
-        .replace('+', ' ')
-      setTextRecordShortcut(formatted)
-    }
-  }, [shortcuts])
 
   const handleOpenWorkspace = async () => {
     try {
@@ -369,38 +371,7 @@ export function EmptyState({
     }
   ]
 
-  const onboardingSteps: Array<{ id: OnboardingStepId; title: string; description: string }> = [
-    {
-      id: 'create-record',
-      title: t('onboarding.steps.createRecord.title'),
-      description: t('onboarding.steps.createRecord.desc'),
-    },
-    {
-      id: 'organize-note',
-      title: t('onboarding.steps.organizeNote.title'),
-      description: t('onboarding.steps.organizeNote.desc'),
-    },
-    {
-      id: 'ai-polish',
-      title: t('onboarding.steps.aiPolish.title'),
-      description: t('onboarding.steps.aiPolish.desc'),
-    },
-  ]
-  const completedStep = onboardingSteps.find((step) => step.id === completedOnboardingStep) || null
-  const nextOnboardingStepId = getNextOnboardingStep(onboardingProgress, completedOnboardingStep)
-  const hasPendingNextStep = getActiveOnboardingStep(onboardingProgress) !== null
-  const currentOnboardingStep = onboardingSteps.find((step) => step.id === activeOnboardingStep)
-    || onboardingSteps.find((step) => step.id === nextOnboardingStepId)
-    || null
-  const currentOnboardingIndex = currentOnboardingStep
-    ? onboardingSteps.findIndex((step) => step.id === currentOnboardingStep.id)
-    : -1
-  const completedOnboardingIndex = completedStep
-    ? onboardingSteps.findIndex((step) => step.id === completedStep.id)
-    : -1
-  const showCompletedState = Boolean(completedStep && hasPendingNextStep)
-  const onboardingComplete = isOnboardingComplete(onboardingProgress)
-  const showOnboarding = showCompletedState || Boolean(currentOnboardingStep)
+  const canResetOnboarding = onboardingProgress && ONBOARDING_STEP_ORDER.some(step => onboardingProgress.steps[step])
   const showActivity = preferences.visibility.activity || preferences.visibility.activityDetail
   const activity = useActivityData(showActivity)
   const customizationSections: Array<{ id: NewTabSectionId; label: string }> = [
@@ -419,7 +390,7 @@ export function EmptyState({
     ...availableSectionIds.filter(id => !preferences.order.includes(id)),
   ]
   const visibleSectionIds = orderedSectionIds.filter(section => (
-    preferences.visibility[section] !== false && (section !== 'onboarding' || showOnboarding)
+    preferences.visibility[section] !== false || (section === 'onboarding' && revealOnboarding)
   ))
   const activitySectionIds: NewTabSectionId[] = ['activity', 'activityDetail']
   const firstVisibleActivitySection = visibleSectionIds.find(section => activitySectionIds.includes(section))
@@ -460,7 +431,7 @@ export function EmptyState({
                   id={sectionId}
                   label={sectionLabels[sectionId]}
                   dragLabel={t('customize.dragHandle', { section: sectionLabels[sectionId] })}
-                  checked={preferences.visibility[sectionId] !== false}
+                  checked={visibleSectionIds.includes(sectionId)}
                   onCheckedChange={checked => handleSectionVisibilityChange(sectionId, checked)}
                 />
               ))}
@@ -468,8 +439,11 @@ export function EmptyState({
           </DropdownMenuGroup>
           <DropdownMenuSeparator />
           <DropdownMenuGroup>
-            {onboardingComplete && (
-              <DropdownMenuItem onSelect={() => void handleResetOnboarding()}>
+            <DropdownMenuItem onSelect={() => void useInitialSetupStore.getState().open()}>
+              {setupText('reopen.action')}
+            </DropdownMenuItem>
+            {canResetOnboarding && (
+              <DropdownMenuItem disabled={onboardingBusy} onSelect={() => void handleResetOnboarding()}>
                 {t('customize.resetOnboarding')}
               </DropdownMenuItem>
             )}
@@ -492,7 +466,7 @@ export function EmptyState({
               alt="NoteGen logo"
               width={96}
               height={96}
-              priority
+              preload
               className="size-24 shrink-0 rounded-3xl shadow-sm dark:invert"
             />
           </EmptyMedia>
@@ -519,7 +493,7 @@ export function EmptyState({
                   alt="NoteGen logo"
                   width={36}
                   height={36}
-                  priority
+                  preload
                   className="size-9 shrink-0 rounded-lg dark:invert"
                 />
                 <div className="flex min-w-0 flex-col gap-1">
@@ -535,6 +509,18 @@ export function EmptyState({
           {renderedSectionIds.map(sectionId => {
             const panel = pluginPanels.find(item => `plugin:${item.key}` === sectionId)
             if (panel) return enableShortcuts ? <PluginEmbeddedView key={sectionId} item={panel} contextKey={contextKey} /> : null
+            if (sectionId === 'onboarding') {
+              return (
+                <OnboardingChecklist
+                  key={sectionId}
+                  progress={onboardingProgress}
+                  actionLabel={onboardingActionLabel}
+                  notice={onboardingNotice}
+                  busy={onboardingBusy}
+                  onStart={onStartOnboardingStep}
+                />
+              )
+            }
             return (
             <Card key={sectionId}>
               {sectionId === 'actions' && (
@@ -563,48 +549,6 @@ export function EmptyState({
                         </Button>
                       ))}
                     </div>
-                  </CardContent>
-                </>
-              )}
-
-              {sectionId === 'onboarding' && (
-                <>
-                  <CardHeader>
-                    <CardTitle>{t('onboarding.title')}</CardTitle>
-                    <CardDescription>{t('onboarding.subtitle')}</CardDescription>
-                  </CardHeader>
-                  <CardContent>
-                    {showCompletedState && completedStep ? (
-                      <div className="flex flex-col gap-4 @lg/new-tab:flex-row @lg/new-tab:items-end @lg/new-tab:justify-between @lg/new-tab:gap-6">
-                        <div className="flex flex-col gap-1">
-                          <p className="text-xs uppercase tracking-wide text-muted-foreground">
-                            {t('onboarding.stepCompletedLabel', { current: completedOnboardingIndex + 1, total: onboardingSteps.length })}
-                          </p>
-                          <h4 className="text-sm font-medium">
-                            {t(`onboarding.completedStates.${completedStep.id}.title`)}
-                          </h4>
-                          <p className="text-xs text-muted-foreground">
-                            {t(`onboarding.completedStates.${completedStep.id}.desc`)}
-                          </p>
-                        </div>
-                        <Button type="button" size="xs" onClick={() => void onContinueToNextStep()}>
-                          {t('onboarding.continue')}
-                        </Button>
-                      </div>
-                    ) : currentOnboardingStep ? (
-                      <div className="flex flex-col gap-4 @lg/new-tab:flex-row @lg/new-tab:items-end @lg/new-tab:justify-between @lg/new-tab:gap-6">
-                        <div className="flex flex-col gap-1">
-                          <p className="text-xs uppercase tracking-wide text-muted-foreground">
-                            {t('onboarding.stepLabel', { current: currentOnboardingIndex + 1, total: onboardingSteps.length })}
-                          </p>
-                          <h4 className="text-sm font-medium">{currentOnboardingStep.title}</h4>
-                          <p className="text-xs text-muted-foreground">{currentOnboardingStep.description}</p>
-                        </div>
-                        <Button type="button" size="xs" onClick={() => void onStartOnboardingStep(currentOnboardingStep.id)}>
-                          {visibleOnboardingStep === currentOnboardingStep.id ? t('onboarding.viewHint') : t('onboarding.start')}
-                        </Button>
-                      </div>
-                    ) : null}
                   </CardContent>
                 </>
               )}

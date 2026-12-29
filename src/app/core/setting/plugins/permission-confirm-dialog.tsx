@@ -1,7 +1,8 @@
 'use client'
 
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { getCodeBlockRenderers } from '@/lib/plugins/code-block-contract'
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import { ChevronDown, ShieldCheck } from 'lucide-react'
 import {
@@ -132,12 +133,12 @@ export function PermissionConfirmDialog({
     })
   }, [plugin])
 
-  useEffect(() => {
+  if (useInputsChanged([open, plugin], true)) {
     setReviewIdentity(open && plugin ? {
-      workspaceId: usePluginStore.getState().currentWorkspaceId,
+      workspaceId: currentWorkspaceId,
       fingerprint: getPluginManifestFingerprint(plugin),
     } : null)
-  }, [open, plugin])
+  }
 
   const currentPlugin = currentPlugins.find((item) => item.manifest.id === plugin?.manifest.id)
   const reviewIsCurrent = Boolean(reviewIdentity?.workspaceId
@@ -157,8 +158,7 @@ export function PermissionConfirmDialog({
     }
   }
 
-  useEffect(() => {
-    if (!open || !plugin) return
+  if (useInputsChanged([open, permissions, plugin], true) && open && plugin) {
     const workspaceState = usePluginStore.getState().getWorkspaceState(plugin.manifest.id)
     const firstReview = Object.keys(workspaceState?.permissions ?? {}).length === 0
     const nextSelected: Partial<Record<PluginPermissionName, boolean>> = {}
@@ -172,20 +172,23 @@ export function PermissionConfirmDialog({
       const grant = workspaceState?.permissions[permission]
       // Preselect on first review only; preserve refusals and leave newly added
       // optional permissions unselected when reviewing an existing installation.
+      const optionalCloudAccess = plugin.manifest.permissions['credentials.use']?.optional
+        && (permission === 'credentials.use' || isNetworkOriginPermissionScope(declaration.scope))
+      const optionalWrite = permission === 'notes.write' || permission === 'editor.write'
       nextSelected[permission] = declaration.optional
-        ? grant?.granted ?? firstReview
+        ? grant?.granted ?? (firstReview && !optionalCloudAccess && !optionalWrite)
         : true
       if (isWorkspacePathPermissionScope(declaration.scope) || isNetworkOriginPermissionScope(declaration.scope)) {
         nextPaths[permission] = grant?.paths?.length
           ? grant.paths.map((path) => path || '.').join(', ')
-          : declaration.scope === 'workspace-folder' ? '.' : ''
+          : declaration.scope === 'workspace-folder' ? (permission === 'notes.write' && declaration.optional ? suggestedFolder : '.') : ''
       }
     }
     setSelected(nextSelected)
     setPathValues(nextPaths)
     setPathErrors({})
     setError(null)
-  }, [open, permissions, plugin])
+  }
 
   const sharedFolder = template !== undefined && boundPermissions.length > 0
 
@@ -201,12 +204,12 @@ export function PermissionConfirmDialog({
     for (const { permission, declaration } of permissions) {
       if (selected[permission] !== true || (!isWorkspacePathPermissionScope(declaration.scope) && !isNetworkOriginPermissionScope(declaration.scope))) continue
       const paths = splitPluginPaths(effectivePaths(permission))
-      if (paths.length === 0) {
-        nextErrors[permission] = t('permissionDialog.pathRequired')
-      } else if (isNetworkOriginPermissionScope(declaration.scope)) {
-        if (paths.some((origin) => !isSafePluginNetworkOrigin(origin))) {
+      if (isNetworkOriginPermissionScope(declaration.scope)) {
+        if (paths.length === 0 || paths.some((origin) => !isSafePluginNetworkOrigin(origin))) {
           nextErrors[permission] = t('permissionDialog.originOnly')
         }
+      } else if (paths.length === 0) {
+        nextErrors[permission] = t('permissionDialog.pathRequired')
       } else if (paths.some((path) => !isSafeRelativePluginPath(path)
         || (path === '.' && declaration.scope !== 'workspace-folder'))) {
         nextErrors[permission] = t('permissionDialog.relativePathOnly')

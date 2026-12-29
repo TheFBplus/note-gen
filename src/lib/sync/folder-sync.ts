@@ -1,11 +1,13 @@
 import { Store } from '@tauri-apps/plugin-store'
+import { isWikiSyncFile, WIKI_SYNC_COMMIT_MESSAGE } from './commit-message'
 import { fetch, Proxy } from '@tauri-apps/plugin-http'
 import { readTextFile } from '@tauri-apps/plugin-fs'
 import { getFilePathOptions, getWorkspacePath } from '@/lib/workspace'
 import { collectMarkdownFiles } from '@/lib/files'
 import { RepoNames } from './github.types'
 import { getSyncRepoName } from './repo-utils'
-import { getGiteaApiBaseUrl } from './gitea'
+import { getDirectoryFiles as getGiteaDirectoryFiles } from './gitea'
+import { getGiteaConnection } from './gitea-connection'
 import { s3Upload } from './s3'
 import { webdavUpload } from './webdav'
 import { S3Config, WebDAVConfig, type SyncPlatform } from '@/types/sync'
@@ -15,9 +17,8 @@ import { fetchGiteeRead } from './gitee-request'
 import { withGithubRepoWriteLock } from './github-repo-write-lock'
 import { withGitRepoWriteLock } from './git-repo-write-lock'
 import { captureWorkspaceRemoteWriteGuard } from './workspace-remote-write-guard'
-import { fetchRemoteRead, recoverRemoteRead, recoverRemoteMutation } from './remote-mutation-recovery'
+import { fetchRemoteRead, recoverRemoteMutation } from './remote-mutation-recovery'
 import { readDirectoryResponse, remoteRecord } from './directory-listing'
-import { fetch as encodeFetch } from './encode-fetch'
 import { getGitlabApiBaseUrl } from './gitlab'
 import { gitBlobVersion } from './remote-content-cache'
 import { syncStaleError } from './sync-stale-error'
@@ -106,7 +107,8 @@ export class FolderSync {
       }
 
       // 3. 根据平台执行批量提交
-      const message = `Sync folder: ${localFolderPath} - ${new Date().toLocaleString('zh-CN')}`
+      const message = filesToUpload.every(file => isWikiSyncFile(file.path, file.content))
+        ? WIKI_SYNC_COMMIT_MESSAGE : `Sync folder: ${localFolderPath} - ${new Date().toLocaleString('zh-CN')}`
       let success = false
       const repoName = this.platform === 's3' || this.platform === 'webdav'
         ? RepoNames.sync
@@ -344,59 +346,18 @@ export class FolderSync {
    * 获取 Gitea 仓库中所有文件的 SHA（递归获取子目录）
    */
   async _getGiteaFiles(repo: string, path: string = ''): Promise<Record<string, { sha: string }>> {
-    const store = await Store.load('store.json')
-    const giteaAccessToken = await store.get<string>('giteaAccessToken')
-    const giteaUsername = await store.get<string>('giteaUsername')
-    const proxyUrl = await store.get<string>('proxy')
-    const proxy: Proxy | undefined = proxyUrl ? { all: proxyUrl } : undefined
-
-    if (!giteaAccessToken || !giteaUsername) {
-      console.error('[Gitea] 缺少 accessToken 或 username')
-      return {}
-    }
-
-    let giteaUrl: string
     try {
-      giteaUrl = await getGiteaApiBaseUrl()
-    } catch {
-      return {}
-    }
-
-    const apiBaseUrl = giteaUrl.endsWith('/') ? giteaUrl.slice(0, -1) : giteaUrl
-
-    const headers = new Headers()
-    headers.append('Authorization', `Bearer ${giteaAccessToken}`)
-
-      const encodedPath = buildRepoContentPath({ path })
-      debugSyncPath('folderSync.gitea.listFiles', {
-        inputPath: path,
-        encodedPath,
-      })
-    const url = `${apiBaseUrl}/repos/${giteaUsername}/${repo}/contents${encodedPath ? '/' + encodedPath : ''}`
-
-    try {
-      const response = await fetch(url, { method: 'GET', headers, proxy })
-
-      if (!response.ok) {
-        console.error('[Gitea] 获取文件列表失败:', response.status)
-        return {}
-      }
-
-      const data = await response.json()
+      const { revision, token, username } = await getGiteaConnection()
+      if (!token || !username) return {}
       const result: Record<string, { sha: string }> = {}
-
-      if (Array.isArray(data)) {
-        for (const item of data) {
-          if (item.type === 'file' && item.path && item.sha) {
-            result[item.path] = { sha: item.sha }
-          } else if (item.type === 'dir' && item.path) {
-            // 递归获取子目录
-            const subFiles = await this._getGiteaFiles(repo, item.path)
-            Object.assign(result, subFiles)
-          }
+      const visit = async (directory: string) => {
+        const entries = await getGiteaDirectoryFiles({ path: directory, repo, expectedRevision: revision })
+        for (const entry of entries) {
+          if (entry.type === 'file' && entry.path && entry.sha) result[entry.path] = { sha: entry.sha }
+          else if (entry.type === 'dir' && entry.path) await visit(entry.path)
         }
       }
-
+      await visit(path)
       return result
     } catch (error) {
       console.error('[Gitea] 获取文件列表异常:', error)
@@ -477,11 +438,10 @@ export class FolderSync {
         if (head === null) return capturedFiles.map(() => null)
         const versions: Version[] = []
         for (const file of capturedFiles) {
-          // Keep non-ASCII metadata headers compatible with Tauri while every
-          // HEAD in one observation reads the same immutable commit.
-          const metadata = await recoverRemoteRead(() => encodeFetch(
+          // Read every file version at the same immutable commit.
+          const metadata = await fetchRemoteRead(
             `${baseUrl}/repository/files/${encodeURIComponent(file.path)}?ref=${encodeURIComponent(head)}`,
-            { method: 'HEAD', headers: new Headers(headers), proxy, connectTimeout: 10_000, maxRedirections: 0 }))
+            { method: 'HEAD', headers, proxy })
           if (metadata.status === 404) { versions.push(null); continue }
           if (!metadata.ok) throw new Error(`GitLab batch metadata request failed: HTTP ${metadata.status}`)
           versions.push({ sha: oid(metadata.headers.get('x-gitlab-blob-id')),

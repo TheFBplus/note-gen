@@ -1,12 +1,15 @@
+import { useRenameFocus } from '../use-rename-focus'
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { PluginFileIcon } from '@/components/plugins/plugin-file-icon'
 import { WikiFolderIcon } from '@/components/wiki/wiki-folder-icon'
 import { isWikiFolderPath } from '@/lib/wiki/path'
-import { ContextMenu, ContextMenuContent, ContextMenuSeparator, ContextMenuTrigger, ContextMenuSub, ContextMenuSubTrigger, ContextMenuSubContent } from "@/components/ui/enhanced-context-menu";
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger, ContextMenuSub, ContextMenuSubTrigger, ContextMenuSubContent } from "@/components/ui/enhanced-context-menu";
 import { Input } from "@/components/ui/input";
 import useArticleStore, { beginDeferredFileActivation, DirTree } from "@/stores/article";
-import { BaseDirectory, exists, mkdir, rename } from "@tauri-apps/plugin-fs";
-import { moveSelfHostedWorkspacePath } from '@/lib/self-hosted-sync/files'
-import { withWorkspacePathMove } from '@/lib/sync/workspace-path-moves'
+import { exists, mkdir } from "@tauri-apps/plugin-fs";
+import { moveEntries, renameEntry } from '../file-moves'
+import { importDroppedFiles } from '../root-drop'
+import { useFileDialogs } from '../file-targets'
 import { Folder, FolderOpen, Database, PackageOpen, Sparkles } from "lucide-react"
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { toast } from "@/hooks/use-toast";
@@ -29,7 +32,7 @@ import { RenameFolder } from './rename-folder'
 import { DeleteFolder } from './delete-folder'
 import useClipboardStore from "@/stores/clipboard"
 import { MobileActionMenu, MobileMenuItem, MobileSeparator } from "../mobile-action-menu"
-import { useIsMobile } from "@/hooks/use-mobile"
+import { useIsMobileApp } from "@/hooks/use-mobile"
 import { useTranslations } from "next-intl"
 import { FolderVectorMenu } from './folder-vector-menu'
 import { pasteIntoFolder } from './paste-into-folder'
@@ -38,20 +41,20 @@ import { LinkedFolder } from '@/lib/files'
 import {
   getFileManagerDragPaths,
   hasFileManagerDragData,
-  moveFileManagerEntries,
+  hasExternalFilesDragData,
   setFileManagerDragData,
 } from '../file-dnd'
 import { debugSyncPath } from "@/lib/sync/remote-file";
 import { appDataDir, join } from '@tauri-apps/api/path'
 import { openPath } from '@tauri-apps/plugin-opener'
 import { BatchSelectionContextMenu } from "../batch-selection-context-menu";
+import { CopyPathMenu } from "../copy-path-menu";
 import { getTopLevelSelectionEntries, toFileSelectionEntry, type FileSelectionEntry } from "../file-selection";
 import { useShallow } from 'zustand/react/shallow';
 import { FileTreeRenameProgress, FileTreeRow, type FileTreeItemProps } from "../file-tree-row";
 import { Badge } from '@/components/ui/badge'
 import { getFileTreeSyncStatus, validateFileTreeName, type FileTreeSyncStatus } from "../file-tree-action-policy";
 import { FileTreeDecorations, type FileTreeRagStatus } from "../file-tree-decorations";
-import { rewriteWorkspaceMarkdownMediaPaths } from '@/lib/markdown-media-path'
 import {
   prepareActiveEditorPathMutationDurably,
 } from '@/lib/editor-deactivation'
@@ -89,16 +92,15 @@ export function FolderItem({
   const [isRenaming, setIsRenaming] = useState(false)
   const renameInProgressRef = useRef(false)
   const renameCancelledRef = useRef(false)
-  const [, setIsComposing] = useState(false)
+  const [isComposing, setIsComposing] = useState(false)
   const [isDragging, setIsDragging] = useState(false)
   const [dragItemCount, setDragItemCount] = useState(0)
-  const inputRef = useRef<HTMLInputElement>(null)
   const dragExpandTimeoutRef = useRef<number | null>(null)
 
   const { assetsPath, fileManagerTextSize, workspacePath } = useSettingStore()
   const deleteEntries = useFileDeletion()
   const pendingDeletionPaths = useFileDeletionStore(state => state.pendingPaths)
-  const isMobile = useIsMobile()
+  const isMobile = useIsMobileApp()
   const t = useTranslations('article.file')
   const tCommon = useTranslations('common')
 
@@ -133,10 +135,9 @@ export function FolderItem({
     loadCollapsibleFiles,
     fileTree,
     setFileTree,
+    finishNewEntry,
     vectorIndexedFiles,
     showKnowledgeBaseStatus,
-    moveLocalEntry,
-    syncOpenTabsForPathChange,
     cleanTabsByDeletedFile,
     cleanTabsByDeletedFolder,
     setSelectedFilePaths,
@@ -150,10 +151,9 @@ export function FolderItem({
     loadCollapsibleFiles: state.loadCollapsibleFiles,
     fileTree: state.fileTree,
     setFileTree: state.setFileTree,
+    finishNewEntry: state.finishNewEntry,
     vectorIndexedFiles: state.vectorIndexedFiles,
     showKnowledgeBaseStatus: state.showKnowledgeBaseStatus,
-    moveLocalEntry: state.moveLocalEntry,
-    syncOpenTabsForPathChange: state.syncOpenTabsForPathChange,
     cleanTabsByDeletedFile: state.cleanTabsByDeletedFile,
     cleanTabsByDeletedFolder: state.cleanTabsByDeletedFolder,
     setSelectedFilePaths: state.setSelectedFilePaths,
@@ -171,9 +171,6 @@ export function FolderItem({
   const renamePending = isRenaming || Boolean(pendingRenameTarget)
   const deletionPending = pendingDeletionPaths.length > 0 && isFileDeletionPending(path, workspacePath)
   const operationPending = renamePending || deletionPending
-  const cacheTree = cloneDeep(fileTree)
-  const currentFolder = getCurrentFolder(path, cacheTree)
-  const parentFolder = currentFolder?.parent
 
   // 检查文件夹是否被剪切
   const isCut = clipboardOperation === 'cut' && clipboardItems.some(entry => entry.path === path)
@@ -266,28 +263,14 @@ export function FolderItem({
     }
   }
 
-  function handleStartRename() {
-    if (operationPending) return
-    // 延迟执行，确保上下文菜单完全关闭
-    setTimeout(() => {
+  const { inputRef, requestRename: handleStartRename, onOpenChange, onCloseAutoFocus } =
+    useRenameFocus(isEditing, true, () => {
+      if (operationPending) return
       renameCancelledRef.current = false
+      setName(item.name)
       setIsEditing(true)
       setRenameError(null)
-      setTimeout(() => {
-        const input = inputRef.current
-        if (input) {
-          input.focus()
-          // 只选中文件名，不包含扩展名
-          const lastDotIndex = item.name.lastIndexOf('.')
-          if (lastDotIndex > 0) {
-            input.setSelectionRange(0, lastDotIndex)
-          } else {
-            input.select()
-          }
-        }
-      }, 100)
-    }, 300)
-  }
+    })
 
   // 粘贴到文件夹
   async function handlePasteInFolder() {
@@ -393,8 +376,6 @@ export function FolderItem({
 
     // 修改文件夹名称
     if (nextName && nextName !== item.name && item.name !== '') {
-      // 获取源路径和目标路径
-      const oldPathOptions = await getFilePathOptions(path)
       const parentPath = path.split('/').slice(0, -1).join('/')
       const targetRelativePath = joinRelativePath(parentPath, nextName)
       const newPathOptions = await getFilePathOptions(targetRelativePath)
@@ -417,122 +398,28 @@ export function FolderItem({
         return
       }
       
-      // 根据工作区类型执行重命名操作
-      const renameOperationId = useArticleStore.getState().beginFileTreeRename(path, targetRelativePath)
-      if (!renameOperationId) {
-        setRenameError(tCommon('loading'))
-        return
-      }
-      try {
-        await withWorkspacePathMove(path, targetRelativePath, async () => {
-          if (await moveSelfHostedWorkspacePath(path, targetRelativePath)) {
-            // Rust journal already completed the atomic move.
-          } else if (workspace.isCustom) {
-            await rename(oldPathOptions.path, newPathOptions.path)
-          } else {
-            await rename(oldPathOptions.path, newPathOptions.path, {
-              newPathBaseDir: BaseDirectory.AppData,
-              oldPathBaseDir: BaseDirectory.AppData
-            })
-          }
-          await syncOpenTabsForPathChange(path, targetRelativePath, false)
-          try {
-            await rewriteWorkspaceMarkdownMediaPaths([{
-              sourcePath: path,
-              targetPath: targetRelativePath,
-            }])
-          } catch (error) {
-            if (await moveSelfHostedWorkspacePath(targetRelativePath, path)) {
-              // Rust journal already completed the rollback.
-            } else if (workspace.isCustom) {
-              await rename(newPathOptions.path, oldPathOptions.path)
-            } else {
-              await rename(newPathOptions.path, oldPathOptions.path, {
-                newPathBaseDir: BaseDirectory.AppData,
-                oldPathBaseDir: BaseDirectory.AppData,
-              })
-            }
-            await syncOpenTabsForPathChange(targetRelativePath, path, false)
-            throw error
-          }
-          useArticleStore.getState().completeFileTreeRename(path, targetRelativePath, renameOperationId)
-          setIsEditing(false)
-        })
-        const { renameVectorDocumentsByPrefix } = await import('@/db/vector')
-        await renameVectorDocumentsByPrefix(path, targetRelativePath)
-      } catch (error) {
-        setRenameError(error instanceof Error ? error.message : String(error))
-        setTimeout(() => inputRef.current?.focus(), 0)
-        return
-      } finally {
-        useArticleStore.getState().finishFileTreeRename(path, targetRelativePath, renameOperationId)
-      }
+      await renameEntry(path, targetRelativePath)
+      setIsEditing(false)
       return
-    } else {
-      // 已有文件夹但名称未改变，直接取消编辑
-      if (item.name !== '' && nextName === item.name) {
-        setIsEditing(false)
+    }
+
+    if (item.name === '' && nextName) {
+      const newFolderPath = joinRelativePath(path, nextName)
+      const pathOptions = await getFilePathOptions(newFolderPath)
+      const options = workspace.isCustom ? undefined : { baseDir: pathOptions.baseDir }
+      if (await exists(pathOptions.path, options)) {
+        setRenameError(t('error.fileExists'))
         return
       }
-
-      // 新建文件夹
-      if (nextName !== '') {
-        // 检查文件夹是否已存在
-        const newFolderPath = joinRelativePath(path, nextName)
-        const pathOptions = await getFilePathOptions(newFolderPath)
-        
-        let isExists = false
-        if (workspace.isCustom) {
-          isExists = await exists(pathOptions.path)
-        } else {
-          isExists = await exists(pathOptions.path, { baseDir: pathOptions.baseDir })
-        }
-        
-        if (isExists) {
-          setRenameError(t('error.fileExists'))
-          setTimeout(() => inputRef.current?.focus(), 0)
-          return
-        } else {
-          // 创建新文件夹
-          if (workspace.isCustom) {
-            await mkdir(pathOptions.path)
-          } else {
-            await mkdir(pathOptions.path, { baseDir: pathOptions.baseDir })
-          }
-          
-          // 更新缓存树
-          if (parentFolder && parentFolder.children) {
-            const index = parentFolder.children?.findIndex(item => item.name === '')
-            parentFolder.children[index].name = nextName
-            parentFolder.children[index].isEditing = false
-            parentFolder.children[index].childrenLoaded = true
-          } else {
-            const index = cacheTree?.findIndex(item => item.name === '')
-            cacheTree[index].name = nextName
-            cacheTree[index].isEditing = false
-            cacheTree[index].childrenLoaded = true
-          }
-        }
-      } else {
-        // 处理空名称情况（取消新建）
-        if (currentFolder?.parent) {
-          const index = currentFolder?.parent?.children?.findIndex(item => item.name === '')
-          if (index !== undefined && index !== -1 && currentFolder?.parent?.children) {
-            currentFolder.parent?.children?.splice(index, 1)
-          }
-        } else {
-          const index = cacheTree.findIndex(item => item.name === '')
-          if (index !== -1) {
-            cacheTree.splice(index, 1)
-          }
-        }
-      }
-    } 
+      if (useSettingStore.getState().workspacePath !== workspacePath) return
+      await mkdir(pathOptions.path, options)
+      if (useSettingStore.getState().workspacePath !== workspacePath) return
+      finishNewEntry(item, nextName.trim())
+    } else if (item.name === '') {
+      finishNewEntry(item)
+    }
     setIsEditing(false)
-    setFileTree(cacheTree)
   }
-
-
 
   function clearDragExpandTimer() {
     if (dragExpandTimeoutRef.current !== null) {
@@ -554,89 +441,31 @@ export function FolderItem({
   }
 
   async function handleDrop(e: React.DragEvent<HTMLDivElement>) {
-    if (!hasFileManagerDragData(e.dataTransfer)) {
-      return
-    }
-
+    const internal = hasFileManagerDragData(e.dataTransfer)
+    if (!internal && !hasExternalFilesDragData(e.dataTransfer)) return
     e.preventDefault()
     e.stopPropagation()
-    clearDragExpandTimer()
-    const renamePaths = getFileManagerDragPaths(e.dataTransfer)
-    if (isFileDeletionPending(path, workspacePath)
-      || renamePaths.some(sourcePath => isFileDeletionPending(sourcePath, workspacePath))) {
-      setIsDragging(false)
-      setDragItemCount(0)
-      return
-    }
-    if (!await prepareActiveEditorPathMutationDurably(activeFilePath, renamePaths)) {
-      setIsDragging(false)
-      setDragItemCount(0)
-      return
-    }
-
-    try {
-      const batchResult = await moveFileManagerEntries(renamePaths, path)
-      if (batchResult.failed.length > 0) {
-        if (batchResult.failed.some(failure => failure.reason === 'conflict')) {
-          await loadCollapsibleFiles(path, {
-            force: true,
-            skipRemoteSync: true,
-          })
-        }
-        if (batchResult.failed.some(failure => failure.reason === 'rollback-failed')) {
-          await loadFileTree({ skipRemoteSync: true })
-        }
-        toast({
-          title: t('context.moveFailed'),
-          description: t(`context.moveFailure.${batchResult.failed[0].reason}`),
-          variant: 'destructive',
-        })
-        return
-      }
-
-      let requiresReload = false
-      for (const result of batchResult.moved) {
-        requiresReload = !moveLocalEntry(result.sourcePath, result.targetPath) || requiresReload
-      }
-      if (requiresReload) await loadFileTree({ skipRemoteSync: true })
-      if (!collapsibleList.includes(path)) await setCollapsibleList(path, true)
-      setSelectedFilePaths(batchResult.moved.map(result => result.targetPath))
-      if (batchResult.moved.length > 1) {
-        toast({
-          title: t('context.moveComplete'),
-          description: t('context.moveResult', {
-            moved: batchResult.moved.length,
-            failed: 0,
-          }),
-        })
-      }
-    } catch (error) {
-      console.error('Move entry into folder failed:', error)
-      toast({
-        title: t('context.moveFailed'),
-        variant: 'destructive',
-      })
-    } finally {
-      clearDragExpandTimer()
-      setIsDragging(false)
-      setDragItemCount(0)
-    }
+    handleDragEnd()
+    if (operationPending || !item.isLocale || item.isSymlink || isEditing) return
+    if (internal) await moveEntries(getFileManagerDragPaths(e.dataTransfer), path)
+    else await importDroppedFiles(Array.from(e.dataTransfer.files), path)
   }
 
   function handleDragOver(e: React.DragEvent<HTMLDivElement>) {
-    if (deletionPending) {
+    if (operationPending || !item.isLocale || item.isSymlink || isEditing) {
       e.preventDefault()
       e.stopPropagation()
       e.dataTransfer.dropEffect = 'none'
       return
     }
-    if (!hasFileManagerDragData(e.dataTransfer)) {
+    if (!hasFileManagerDragData(e.dataTransfer) && !hasExternalFilesDragData(e.dataTransfer)) {
       return
     }
 
     e.preventDefault()
     e.stopPropagation()
-    const renamePaths = getFileManagerDragPaths(e.dataTransfer)
+    const internal = hasFileManagerDragData(e.dataTransfer)
+    const renamePaths = internal ? getFileManagerDragPaths(e.dataTransfer) : []
     if (renamePaths.some(sourcePath => sourcePath === path || path.startsWith(`${sourcePath}/`))) {
       e.dataTransfer.dropEffect = 'none'
       clearDragExpandTimer()
@@ -644,14 +473,14 @@ export function FolderItem({
       setDragItemCount(0)
       return
     }
-    e.dataTransfer.dropEffect = 'move'
-    setDragItemCount(renamePaths.length)
+    e.dataTransfer.dropEffect = internal ? 'move' : 'copy'
+    setDragItemCount(internal ? renamePaths.length : e.dataTransfer.items.length)
     scheduleDragExpand()
     setIsDragging(true)
   }
 
   function handleDragleave(e: React.DragEvent<HTMLDivElement>) {
-    if (!hasFileManagerDragData(e.dataTransfer)) {
+    if (!hasFileManagerDragData(e.dataTransfer) && !hasExternalFilesDragData(e.dataTransfer)) {
       return
     }
 
@@ -668,7 +497,7 @@ export function FolderItem({
   }
 
   function handleDragStart(ev: React.DragEvent<HTMLDivElement>) {
-    if (operationPending || !item.isLocale || isEditing) {
+    if (operationPending || !item.isLocale || isEditing || (isSelected && selectionEntries.some(entry => !entry.isLocale))) {
       ev.preventDefault()
       return
     }
@@ -679,6 +508,15 @@ export function FolderItem({
       : [path]
     setFileManagerDragData(ev.dataTransfer, selectedPaths)
   }
+
+  useEffect(() => {
+    window.addEventListener('dragend', handleDragEnd)
+    window.addEventListener('drop', handleDragEnd)
+    return () => {
+      window.removeEventListener('dragend', handleDragEnd)
+      window.removeEventListener('drop', handleDragEnd)
+    }
+  }, [])
 
   function handleDragEnd() {
     clearDragExpandTimer()
@@ -700,7 +538,7 @@ export function FolderItem({
     // 文件树选择状态。不要把不存在于本地的目录写入 activeFilePath，
     // 否则编辑器会把它当成普通路径并尝试读取本地元数据。
     if (item.isLocale) {
-      await setActiveFilePath(
+      const activation = setActiveFilePath(
         path,
         true,
         isMobile
@@ -710,6 +548,8 @@ export function FolderItem({
               tabMetadata: { name: item.name, isFolder: true },
             },
       )
+      if (!isMobile && useArticleStore.getState().activeFilePath === path) setSelectedFilePaths([path])
+      await activation
     } else {
       if (activeFilePath === path) {
         await setActiveFilePath('')
@@ -782,33 +622,25 @@ export function FolderItem({
     }
   }
 
-
-
   function handleEditEnd() {
     if (renameInProgressRef.current || pendingRenameTarget) return
     renameCancelledRef.current = true
-    if (currentFolder?.parent) {
-      const index = currentFolder?.parent?.children?.findIndex(item => item.name === '')
-      if (index !== undefined && index !== -1 && currentFolder?.parent?.children) {
-        currentFolder.parent?.children?.splice(index, 1)
-      }
-    } else {
-      const index = cacheTree.findIndex(item => item.name === '')
-      if (index !== -1) {
-        cacheTree.splice(index, 1)
-      }
-    }
-    setFileTree(cacheTree)
+    setIsComposing(false)
+    setName(item.name)
+    setRenameError(null)
+    focusSidebar?.()
+    finishNewEntry(item)
     setIsEditing(false)
   }
 
+  if (useInputsChanged([item.isEditing, item.name]) && item.isEditing) {
+    setIsEditing(true)
+    setName(item.name)
+  }
+
   useEffect(() => {
-    if (item.isEditing) {
-      renameCancelledRef.current = false
-      setIsEditing(true)
-      setName(item.name)
-      setTimeout(() => inputRef.current?.focus(), 300);
-    }
+    if (!item.isEditing) return
+    renameCancelledRef.current = false
   }, [item.isEditing, item.name])
 
   useEffect(() => {
@@ -883,19 +715,20 @@ export function FolderItem({
   const isExpanded = expanded ?? collapsibleList.includes(path)
 
   return (
-    <ContextMenu>
+    <ContextMenu onOpenChange={onOpenChange}>
       <ContextMenuTrigger asChild>
         <FileTreeRow
           path={path}
           kind="folder"
           level={level}
-          active={path === activeFilePath}
+          activePath={activeFilePath}
           selected={isSelected}
-          aria-busy={operationPending}
+          selectionCount={selectionEntries.length}
+          aria-busy={operationPending || item.loading}
           className={renamePending ? 'pointer-events-none' : undefined}
           dropTarget={isDragging}
           dropLabel={isDragging
-            ? t('context.dropTarget', { name: item.name, count: dragItemCount })
+            ? t('context.dropTarget', { name: path, count: dragItemCount })
             : undefined}
           expanded={isExpanded}
           expandable={expandable}
@@ -952,15 +785,15 @@ export function FolderItem({
                     onCompositionEnd={handleCompositionEnd}
                     onClick={(event) => event.stopPropagation()}
                     onKeyDown={(e) => {
-                      // 阻止删除快捷键冒泡到全局快捷键处理器
+                      if (isComposing || e.nativeEvent.isComposing || e.keyCode === 229) return
                       if (e.key === 'Backspace' || e.key === 'Delete') {
                         e.stopPropagation()
                       }
-                      if (e.code === 'Enter' && !e.nativeEvent.isComposing) {
+                      if (e.key === 'Enter') {
                         e.preventDefault()
                         e.stopPropagation()
                         handleRename()
-                      } else if (e.code === 'Escape') {
+                      } else if (e.key === 'Escape') {
                         e.preventDefault()
                         e.stopPropagation()
                         handleEditEnd()
@@ -989,7 +822,7 @@ export function FolderItem({
                     ) : (
                       <Folder className={`${iconSize} shrink-0`} />
                     )} />}
-                    <span className={`text-${fileManagerTextSize} min-w-0 flex-1 truncate ${item.loading ? 'text-muted-foreground' : ''}`}>{item.name}</span>
+                    <span className={`text-${fileManagerTextSize} min-w-0 flex-1 truncate`}>{item.name}</span>
                   </div>
                   <FileTreeDecorations
                     path={path}
@@ -1043,7 +876,7 @@ export function FolderItem({
             }
         </FileTreeRow>
       </ContextMenuTrigger>
-      <ContextMenuContent
+      <ContextMenuContent onCloseAutoFocus={onCloseAutoFocus}
         onClickCapture={event => {
           if (!operationPending) return
           event.preventDefault()
@@ -1061,6 +894,10 @@ export function FolderItem({
           <>
             <NewFile item={item} />
             <NewFolder item={item} />
+            <ContextMenuItem inset disabled={!item.isLocale || operationPending || item.loading || item.isSymlink}
+              onSelect={() => useFileDialogs.setState({ move: [path] })}>
+              {t('operations.moveTo')}
+            </ContextMenuItem>
             <FileTreeExpansionMenu disabled={expansionLocked} folderPath={path} />
             <ContextMenuSeparator />
             <ViewDirectory item={item} />
@@ -1089,6 +926,7 @@ export function FolderItem({
             <CopyFolder item={item} shortcut={`${modKey}C`} />
             <DuplicateFolder item={item} />
             <PasteInFolder item={item} shortcut={`${modKey}V`} />
+            <CopyPathMenu path={path} disabled={!item.isLocale || operationPending || !item.name} />
             <ContextMenuSeparator />
             <UploadFolder item={item} />
             <DownloadFolder item={item} />

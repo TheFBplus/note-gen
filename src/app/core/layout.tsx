@@ -1,8 +1,10 @@
 'use client'
 
-import { ThemeProvider } from "@/components/theme-provider"
+import { composingKey, desktopShortcutBlocked } from '@/lib/desktop-keyboard'
+import { FileOperationDialogs } from './main/file/file-operation-dialogs'
 import { CloseBehaviorGuard } from "@/components/close-behavior-guard"
-import useSettingStore from "@/stores/setting"
+import useSettingStore, { useSettingsHydrationStore } from "@/stores/setting"
+import { useAppLaunchReady } from '@/components/app-launch'
 import { useEffect, useRef, useState } from "react";
 import { initAllDatabases } from "@/db"
 import dayjs from "dayjs"
@@ -14,11 +16,12 @@ import ptBR from "dayjs/locale/pt-br";
 import { useI18n } from "@/hooks/useI18n"
 import useVectorStore from "@/stores/vector"
 import useImageStore from "@/stores/imageHosting"
-import useShortcutStore from "@/stores/shortcut"
+import useShortcutStore, { handleForegroundShortcut } from "@/stores/shortcut"
 import useEditorShortcutStore from "@/stores/editor-shortcut"
 import useUpdateStore from "@/stores/update"
 import initQuickRecordText from "@/lib/shortcut/quick-record-text"
 import { useRouter, usePathname, useSearchParams } from "next/navigation"
+import AppStatus from '@/components/app-status'
 import initShowWindow from "@/lib/shortcut/show-window"
 import { initMcp } from "@/lib/mcp/init"
 import { reportAppStart } from "@/lib/event-report"
@@ -39,15 +42,20 @@ import { initAutoDataSyncRuntime } from "@/lib/sync/auto-data-sync-queue"
 import { initManagedBackupRuntime } from "@/lib/backup/managed-backup"
 import { useSidebarStore } from "@/stores/sidebar"
 import { useTranslations } from "next-intl"
+import { SelfHostedSyncStatusProvider } from "@/contexts/self-hosted-sync-status"
 import { SettingsDialog } from "./setting/components/settings-dialog"
 import { settingSections, type SettingSection, useSettingsDialogStore } from "@/stores/settings-dialog"
 import { MemoryAutoNotifications } from "@/components/memories/memory-auto-notifications"
+import { ChatScheduleRuntime } from '@/components/chat-ui/chat-schedule-runtime'
 import { WebClipperBridge } from "@/components/web-clipper-bridge"
 import { LocalMcpBridge } from "@/components/local-mcp-bridge"
 import { PluginCommandPalette } from "@/components/plugins/plugin-command-palette"
 import { PluginHostBridge } from "@/components/plugins/plugin-host-bridge"
 import { PluginDialogHost } from "@/components/plugins/plugin-dialog-host"
 import { DesktopScreenshotBridge } from "@/components/desktop-screenshot-bridge"
+import { InitialSetupScreen } from '@/components/initial-setup/initial-setup-screen'
+import { useInitialSetupStore } from '@/stores/initial-setup'
+import { getRecordTabPath } from './main/mark/mark-record-tab'
 
 export default function RootLayout({
   children,
@@ -71,6 +79,35 @@ export default function RootLayout({
   const t = useTranslations()
   const { toast } = useToast()
   const [pluginsReady, setPluginsReady] = useState(false)
+  const [startupFailed, setStartupFailed] = useState(false)
+  const [appearanceReady, setAppearanceReady] = useState(false)
+  const setupHydrated = useInitialSetupStore(state => state.hydrated)
+  const setupVisible = useInitialSetupStore(state => state.visible)
+  const showSetup = pluginsReady && setupVisible
+  useAppLaunchReady(startupFailed || (setupHydrated && (setupVisible ? pluginsReady : appearanceReady)))
+
+  useEffect(() => {
+    let cancelled = false
+    // Full settings hydration can wait for remote model configuration. Restore
+    // just the local appearance before revealing an existing user's workspace.
+    async function restoreAppearance() {
+      const store = await Store.load('store.json')
+      const [scale, font, colors] = await Promise.all([
+        store.get<number>('uiScale'),
+        store.get<string>('appFontFamily'),
+        store.get<typeof customThemeColors>('customThemeColors'),
+      ])
+      if (cancelled || useSettingsHydrationStore.getState().status !== 'loading') return
+      useSettingStore.setState(state => ({
+        uiScale: scale ?? state.uiScale,
+        appFontFamily: font ?? state.appFontFamily,
+        customThemeColors: colors ?? state.customThemeColors,
+      }))
+    }
+    void restoreAppearance().catch(error => console.error('Failed to restore appearance:', error))
+      .finally(() => { if (!cancelled) setAppearanceReady(true) })
+    return () => { cancelled = true }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -230,6 +267,7 @@ export default function RootLayout({
     }
 
     const handleTrayAction = async (action: string) => {
+      if ((action === 'new-note' || action === 'new-folder') && desktopShortcutBlocked()) return
       switch (action) {
         case 'new-note':
           await showSidebarTab('files')
@@ -286,7 +324,7 @@ export default function RootLayout({
         void handleTrayAction(event.payload)
       })
       const openSettingsUnlisten = await window.listen<string>('open-settings', () => {
-        openSettings()
+        if (!desktopShortcutBlocked()) openSettings()
       })
 
       if (cancelled) {
@@ -343,18 +381,36 @@ export default function RootLayout({
     let cancelled = false
     let stopManagedBackup: (() => void) | undefined
     let stopQuickRecord: (() => void) | undefined
+    let stopShowWindow: (() => void) | undefined
     let stopWiki: (() => void) | undefined
 
+    void useInitialSetupStore.getState().hydrate()
     void reportAppStart()
 
     const initializeApp = async () => {
       try {
         await initSettingData()
+        if (cancelled) return
+        void initMcp()
         initMainHosting()
 
         // 先完成数据库和默认工作区初始化，避免首次启动时其他逻辑抢先读取空目录或未建表数据库。
         await initAllDatabases()
         if (cancelled) return
+        // Bind actions before accepting hotkeys, independently of indexing and sync.
+        stopShowWindow = initShowWindow()
+        const cleanupQuickRecord = await initQuickRecordText().catch((error) => {
+          console.error('Failed to initialize quick recording:', error)
+          return undefined
+        })
+        if (cancelled) {
+          cleanupQuickRecord?.()
+          return
+        }
+        stopQuickRecord = cleanupQuickRecord
+        window.addEventListener('keydown', handleForegroundShortcut, true)
+        void initShortcut().catch((error) => console.error('Failed to initialize global shortcuts:', error))
+        initEditorShortcuts()
         const { resumeWorkspacePathMoves } = await import('@/lib/sync/workspace-path-moves')
         resumeWorkspacePathMoves()
         setPluginsReady(true)
@@ -376,26 +432,16 @@ export default function RootLayout({
         stopWiki = cleanupWiki
         stopManagedBackup = initManagedBackupRuntime()
 
-        void initShortcut().catch((error) => console.error('Failed to initialize global shortcuts:', error))
-        initEditorShortcuts()
         await initVectorDb()
         if (cancelled) return
         await useArticleStore.getState().initVectorIndexedFiles()
         if (cancelled) return
 
-        const cleanupQuickRecord = await initQuickRecordText()
-        if (cancelled) {
-          cleanupQuickRecord()
-          return
-        }
-        stopQuickRecord = cleanupQuickRecord
-        initShowWindow()
-        initMcp()
-
         await initUpdateStore()
         if (cancelled) return
         checkForUpdates()
       } catch (error) {
+        if (!cancelled) setStartupFailed(true)
         console.error('Failed to initialize app core:', error)
       }
     }
@@ -404,6 +450,8 @@ export default function RootLayout({
 
     return () => {
       cancelled = true
+      window.removeEventListener('keydown', handleForegroundShortcut, true)
+      stopShowWindow?.()
       stopManagedBackup?.()
       stopQuickRecord?.()
       stopWiki?.()
@@ -449,24 +497,57 @@ export default function RootLayout({
     }
   }, [currentLocale])
 
-  // 禁用浏览器后退快捷键（Backspace）和添加搜索快捷键（Cmd/Ctrl+F）
+  // 记录编辑快捷键、编辑器和侧栏搜索，以及浏览器后退键拦截。
   useEffect(() => {
+    // Radix listens for Escape at document capture, before a field's own key handler.
+    const protectEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      if (composingKey(event)) {
+        event.stopPropagation()
+      } else if (useShortcutStore.getState().recordingShortcut) {
+        event.preventDefault()
+        event.stopPropagation()
+        if (event.target instanceof HTMLElement) event.target.blur()
+      }
+    }
+    const handleRecordShortcut = (e: KeyboardEvent) => {
+      if (pathname !== '/core/main' || useInitialSetupStore.getState().visible
+        || e.defaultPrevented || e.isComposing || (!e.metaKey && !e.ctrlKey) || e.altKey || e.shiftKey) return
+
+      const key = e.key.toLowerCase()
+      if (key !== 'f' && key !== 's') return
+
+      const target = e.target instanceof Element ? e.target : null
+      const markId = Number(target?.closest<HTMLElement>('[data-record-detail]')?.dataset.recordDetail)
+      if (!Number.isSafeInteger(markId) || markId <= 0 || desktopShortcutBlocked(e)) return
+      if (target?.closest('.math-draft')) return
+
+      e.preventDefault()
+      e.stopPropagation()
+      if (key === 'f') emitter.emit('editor-search-trigger', { filePath: getRecordTabPath(markId) })
+      else if (!e.repeat) emitter.emit('record-editor-save-requested', { markId })
+    }
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (useInitialSetupStore.getState().visible || composingKey(e)) return
       // 搜索快捷键：Cmd+F (macOS) 或 Ctrl+F (Windows/Linux)
-      if ((e.metaKey || e.ctrlKey) && e.key === 'f') {
-        if (e.defaultPrevented) return
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+        if (desktopShortcutBlocked(e)) return
 
         // 检查焦点是否在编辑器内
         const target = e.target instanceof Element ? e.target : null
+        if (target?.closest('.math-draft')) return
         const isFocusInEditor = Boolean(target?.closest('#aritcle-md-editor'))
 
         // 如果焦点在编辑器内，触发编辑器搜索
         if (isFocusInEditor) {
           e.preventDefault()
           // 触发编辑器内搜索
-          emitter.emit('editor-search-trigger' as any)
+          emitter.emit('editor-search-trigger')
           return
         }
+
+        if (isEditableKeyboardTarget(target) && !target?.closest('[data-workspace-search]')) return
 
         // 否则聚焦左侧栏搜索
         e.preventDefault()
@@ -488,35 +569,38 @@ export default function RootLayout({
 
     }
 
+    window.addEventListener('keydown', protectEscape, true)
+    window.addEventListener('keydown', handleRecordShortcut, true)
     window.addEventListener('keydown', handleKeyDown)
     return () => {
+      window.removeEventListener('keydown', protectEscape, true)
+      window.removeEventListener('keydown', handleRecordShortcut, true)
       window.removeEventListener('keydown', handleKeyDown)
     }
   }, [pathname, router])
 
   return (
-    <ThemeProvider
-      attribute="class"
-      defaultTheme="system"
-      enableSystem
-      disableTransitionOnChange
-    >
-      <TextSizeProvider>
-        <TitleBar />
-        <main className="flex flex-1 flex-col overflow-hidden w-full h-[calc(100vh-36px)] mt-9">
+    <TextSizeProvider>
+      <TitleBar minimal={showSetup} menuReady={pluginsReady} />
+      {!showSetup && <AppStatus />}
+      <SelfHostedSyncStatusProvider>
+        <main inert={showSetup} aria-hidden={showSetup} className="flex flex-1 flex-col overflow-hidden w-full h-[calc(100vh_-_var(--title-bar-height))] mt-[var(--title-bar-height)]">
+          <FileOperationDialogs />
           {children}
         </main>
-        <SettingsDialog />
-        <SyncConfirmDialog />
-        <MemoryAutoNotifications />
-        <WebClipperBridge />
-        <DesktopScreenshotBridge ready={pluginsReady} />
-        <LocalMcpBridge />
-        <PluginHostBridge ready={pluginsReady} locale={currentLocale} />
-        <PluginCommandPalette />
-        <PluginDialogHost />
-        <CloseBehaviorGuard />
-      </TextSizeProvider>
-    </ThemeProvider>
+        {!showSetup && <SettingsDialog />}
+        <InitialSetupScreen ready={pluginsReady} />
+      </SelfHostedSyncStatusProvider>
+      <SyncConfirmDialog />
+      <MemoryAutoNotifications />
+      {pluginsReady && !showSetup && <ChatScheduleRuntime />}
+      <WebClipperBridge />
+      <DesktopScreenshotBridge ready={pluginsReady} />
+      <LocalMcpBridge />
+      <PluginHostBridge ready={pluginsReady} locale={currentLocale} />
+      <PluginCommandPalette />
+      <PluginDialogHost />
+      <CloseBehaviorGuard />
+    </TextSizeProvider>
   );
 }

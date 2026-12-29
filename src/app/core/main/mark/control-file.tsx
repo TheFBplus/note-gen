@@ -1,10 +1,13 @@
+'use client'
+
 import { TooltipButton } from "@/components/tooltip-button"
 import { FilePlus } from "lucide-react"
 import { useTranslations } from 'next-intl'
 import { open } from '@tauri-apps/plugin-dialog';
+import { platform } from '@tauri-apps/plugin-os'
 import useMarkStore from "@/stores/mark";
 import { insertMark } from "@/db/marks";
-import { useEffect, useCallback } from 'react'
+import { useEffect, useRef } from 'react'
 import emitter from '@/lib/emitter'
 import { v4 as uuid } from 'uuid'
 import { toast } from '@/hooks/use-toast'
@@ -17,51 +20,48 @@ import {
   parseLocalDocument,
 } from '@/lib/document-parser'
 
-export function ControlFile() {
+export function ControlFile({ shortcut }: { shortcut?: string }) {
   const t = useTranslations();
   const { addQueue, setQueue, removeQueue } = useMarkStore()
   const completeRecord = useRecordCompletion()
 
-  const handleSelectFile = useCallback(() => {
-    selectFile()
-  }, [])
+  const picking = useRef(false)
 
   useEffect(() => {
+    const handleSelectFile = () => { void selectFile() }
     emitter.on('toolbar-shortcut-file', handleSelectFile)
-    return () => {
-      emitter.off('toolbar-shortcut-file', handleSelectFile)
-    }
-  }, [handleSelectFile])
+    return () => emitter.off('toolbar-shortcut-file', handleSelectFile)
+  })
+
+  function showImportError(error: unknown) {
+    const description = error instanceof DocumentParseError
+      ? t(`record.capture.${getDocumentParseMessageKey(error.code)}`)
+      : error instanceof Error ? error.message : String(error)
+    toast({ title: t('common.error'), description, variant: 'destructive' })
+  }
 
   async function selectFile() {
-    const filePath = await open({
-      multiple: false,
-      directory: false,
-    });
-    if (!filePath) return
-
-    await readFileByPath(filePath)
+    if (picking.current) return
+    picking.current = true
+    try {
+      const os = platform()
+      if (os !== 'android' && os !== 'ios') {
+        const file = await open({ multiple: false, directory: false })
+        if (file) await readFileByPath(file, null)
+        return
+      }
+      const { pickMobileFiles } = await import('@/app/mobile/transfer/import-items')
+      await pickMobileFiles()
+    } catch (error) {
+      showImportError(error)
+    } finally {
+      picking.current = false
+    }
   }
 
-  async function saveFileRecord(path: string, desc: string, content: string, tagId: number) {
-    const result = await insertMark({
-      tagId,
-      type: 'file',
-      desc,
-      content,
-      url: path
-    })
-    const markId = Number(result.lastInsertId || 0) || null
-    await completeRecord({
-      markId,
-      tagId,
-      typeLabel: t('record.mark.type.file'),
-    })
-  }
-
-  async function readFileByPath(path: string) {
+  async function readFileByPath(path: string, name: string | null) {
     const tagId = await getDefaultRecordSaveTagId()
-    const fileName = getDocumentFileName(path)
+    const fileName = name || getDocumentFileName(path)
     const desc = fileName
     let content = ''
     const queueId = uuid()
@@ -81,10 +81,11 @@ export function ControlFile() {
       removeQueue(queueId)
     }
 
-    await saveFileRecord(path, desc, content, tagId)
+    const result = await insertMark({ tagId, type: 'file', desc, content, url: path })
+    await completeRecord({ markId: Number(result.lastInsertId || 0) || null, tagId, typeLabel: t('record.mark.type.file') })
   }
 
   return (
-    <TooltipButton icon={<FilePlus />} tooltipText={t('record.mark.type.file')} onClick={selectFile} />
+    <TooltipButton shortcut={shortcut} icon={<FilePlus />} tooltipText={t('record.mark.type.file')} onClick={selectFile} />
   )
 }

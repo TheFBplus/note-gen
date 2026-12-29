@@ -1,17 +1,20 @@
 'use client'
 
 import { confirm } from '@tauri-apps/plugin-dialog'
-import { ArrowDownAZ, Calendar, Clock, Cloud, Database, DatabaseZap, Download, EllipsisVertical, LoaderCircle, PackageOpen, RefreshCw, SortAsc, SortDesc, Upload } from 'lucide-react'
+import { ArrowDownAZ, Calendar, Clock, Link2, Cloud, Database, DatabaseZap, Download, EllipsisVertical, LoaderCircle, PackageOpen, RefreshCw, SortAsc, SortDesc, Upload } from 'lucide-react'
 import { useTranslations } from 'next-intl'
-import { useEffect } from 'react'
+import { linkPreference } from './file-moves'
+import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
-import { ResponsiveActionMenu } from '@/components/responsive-action-menu'
+import { ResponsiveActionMenu, type ResponsiveActionMenuItem } from '@/components/responsive-action-menu'
 import { toast } from '@/hooks/use-toast'
 import useArticleStore from '@/stores/article'
 import type { SortDirection, SortType } from '@/stores/article'
 import useCloudLibraryStore from '@/stores/cloud-library'
+import { trackLibraryTransfer } from '@/stores/sync-activity'
+import useSettingStore from '@/stores/setting'
 import useVectorStore from '@/stores/vector'
 import { cn } from '@/lib/utils'
 import { getSyncConfiguration } from './file-tree-action-policy'
@@ -25,19 +28,28 @@ type CloudLibraryMenuSortOptions = {
 
 export function CloudLibraryMenu({
   className,
+  actions = [],
   sortOptions,
   onRefresh,
+  onOpenSyncSettings,
   refreshing = false,
 }: {
   className?: string
+  actions?: ResponsiveActionMenuItem[]
   sortOptions?: CloudLibraryMenuSortOptions
   onRefresh?: () => void
+  onOpenSyncSettings?: () => void
   refreshing?: boolean
 }) {
   const t = useTranslations('article.file.cloudLibrary')
   const tToolbar = useTranslations('article.file.toolbar')
+  const tOperations = useTranslations('article.file.operations')
+  const [updateLinks, setUpdateLinks] = useState(() =>
+    typeof window === 'undefined' || localStorage.getItem(linkPreference) !== 'off'
+  )
   const tSync = useTranslations('settings.sync')
   const router = useRouter()
+  const supportsManualTransfers = useSettingStore(state => state.primaryBackupMethod !== 'selfHosted')
   const {
     loadFileTree,
     loadRemoteSyncFiles,
@@ -79,14 +91,16 @@ export function CloudLibraryMenu({
         : tSync('status.unconfigured'),
       variant: 'destructive',
     })
-    router.push('/mobile/setting/pages/sync')
+    onOpenSyncSettings?.()
+    router.replace('/mobile/setting/pages/sync')
     return false
   }
 
   async function handlePullAll() {
-    if (!await ensureSyncConfigured()) return
+    if (!supportsManualTransfers || !await ensureSyncConfigured()) return
     try {
-      const result = await pullAllFiles(undefined, { includeStaticAssets: true })
+      const result = await trackLibraryTransfer('pull-files', '', report =>
+        pullAllFiles(report, { includeStaticAssets: true }))
       await loadFileTree()
       toast({
         title: t('pullComplete'),
@@ -107,7 +121,7 @@ export function CloudLibraryMenu({
   }
 
   async function handleUploadAll() {
-    if (!await ensureSyncConfigured()) return
+    if (!supportsManualTransfers || !await ensureSyncConfigured()) return
     const accepted = await confirm(t(syncStaticAssets ? 'uploadFilesWithAssetsWarning' : 'uploadFilesWarning'), {
       title: t('uploadFiles'),
       kind: 'warning',
@@ -115,11 +129,14 @@ export function CloudLibraryMenu({
     if (!accepted) return
 
     try {
-      const result = await uploadAllFiles(progress => {
-        if (progress.phase === 'uploaded' && progress.path && progress.sha) {
-          markFileRemote(progress.path, progress.sha)
+      const result = await trackLibraryTransfer('upload-files', '',
+        report => uploadAllFiles(report, { includeStaticAssets: syncStaticAssets }),
+        progress => {
+          if (progress.phase === 'uploaded' && progress.path && progress.sha) {
+            markFileRemote(progress.path, progress.sha)
+          }
         }
-      }, { includeStaticAssets: syncStaticAssets })
+      )
       await loadFileTree({ skipRemoteSync: true })
       await loadRemoteSyncFiles()
       toast({
@@ -196,7 +213,7 @@ export function CloudLibraryMenu({
 
   return (
     <ResponsiveActionMenu
-      title={t('title')}
+      title={t('more')}
       desktopAlign="start"
       desktopClassName="w-72"
       trigger={
@@ -206,13 +223,14 @@ export function CloudLibraryMenu({
           size="icon"
           className={cn('relative focus-visible:border-transparent focus-visible:ring-0', className)}
           disabled={busy}
-          aria-label={t('title')}
-          title={t('title')}
+          aria-label={t('more')}
+          title={t('more')}
         >
           {busy ? <LoaderCircle className="size-4 animate-spin" /> : <EllipsisVertical className="size-4" />}
         </Button>
       }
       items={[
+        ...actions,
         ...(onRefresh ? [{
           key: 'refresh-files',
           label: tToolbar('refresh'),
@@ -244,6 +262,17 @@ export function CloudLibraryMenu({
               aria-label={t('showRemoteFiles')}
             />
           ),
+        },
+        {
+          key: 'update-links',
+          label: tOperations('updateLinks'),
+          icon: <Link2 />,
+          keepOpen: true,
+          selected: updateLinks,
+          onSelect: () => {
+            localStorage.setItem(linkPreference, updateLinks ? 'off' : 'on')
+            setUpdateLinks(!updateLinks)
+          },
         },
         {
           key: 'static-assets',
@@ -287,7 +316,7 @@ export function CloudLibraryMenu({
           icon: sortOptions.direction === 'asc' ? <SortDesc /> : <SortAsc />,
           onSelect: () => sortOptions.setDirection(sortOptions.direction === 'asc' ? 'desc' : 'asc'),
         }] : []),
-        {
+        ...(supportsManualTransfers ? [{
           key: 'upload-files',
           label: t('uploadFiles'),
           icon: <Upload />,
@@ -296,7 +325,7 @@ export function CloudLibraryMenu({
           onSelect: handleUploadAll,
           disabled: busy,
         },
-        { key: 'download-files', label: t('downloadFiles'), icon: <Download />, onSelect: handlePullAll, disabled: busy },
+        { key: 'download-files', label: t('downloadFiles'), icon: <Download />, onSelect: handlePullAll, disabled: busy }] : []),
         {
           key: 'auto-vector',
           label: t('autoUpdate'),

@@ -65,5 +65,8 @@
         "htmlEmbedDesc": "插入可交互的 HTML 组件"
       }
     }
+  },
+  "todoSubtasks": {
+    "progress": "{completed}/{total} 个子任务已完成"
   }
 }

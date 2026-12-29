@@ -1,3 +1,5 @@
+import { noteSyncQuota, syncHttpError } from './sync-http-error'
+import { getGitUploadCommitMessage, getWikiPathCommitMessage } from './commit-message'
 import { assertConditionalResponse } from './write-condition'
 import { withGithubRepoWriteLock } from './github-repo-write-lock'
 import { fetchRemoteRead, recoverRemoteMutation } from './remote-mutation-recovery'
@@ -9,7 +11,7 @@ import { v4 as uuid } from 'uuid';
 import { GithubError, GithubRepoInfo, OctokitResponse } from './github.types';
 import { fetch, Proxy } from '@tauri-apps/plugin-http'
 import { buildRepoContentPath, buildRepoContentsEndpoint, buildRemoteLogicalPath, debugSyncPath, readSyncResponseJson, syncDataError, encodeRemoteFileContent, decodeBase64ToBytes } from './remote-file'
-import { readGitTreeDirectory, readDirectoryResponse, remoteRecord } from './directory-listing'
+import { readGitTreeDirectory, readLatestGitCommit, type CommitHint, readDirectoryResponse, remoteRecord } from './directory-listing'
 export { decodeBase64ToString } from './remote-file';
 
 export function uint8ArrayToBase64(data: Uint8Array) {
@@ -146,7 +148,8 @@ export async function uploadFile(
       const branch = await githubMutationBranch(baseUrl, headers, proxy, !sha)
       const desiredVersion = await gitBlobVersion(decodeBase64ToBytes(base64Content), sha?.length)
       const logicalPath = buildRemoteLogicalPath({ path, filename }).split('/').filter(Boolean).join('/')
-      const body = JSON.stringify({ message: message || `Upload ${filename || id}`, content: base64Content, sha, branch: branch || undefined })
+      const commitMessage = getGitUploadCommitMessage(logicalPath, file, message || `Upload ${filename || id}`)
+      const body = JSON.stringify({ message: commitMessage, content: base64Content, sha, branch: branch || undefined })
       const response = await recoverRemoteMutation({ beforeWrite,
         send: () => fetch(url, { method: 'PUT', headers: new Headers(headers), body, proxy }),
         reconcile: () => reconcileGithubMutation(baseUrl, logicalPath, branch, headers, proxy, sha || null, desiredVersion),
@@ -178,7 +181,7 @@ export async function uploadFile(
   }
 }
 
-export async function getDirectoryFiles({ path, repo, cache }: { path: string; repo: string; cache?: Map<string, Promise<unknown>> }) {
+async function directoryRequest(repo: string) {
   const store = await Store.load('store.json')
   const token = await store.get<string>('accessToken')
   const username = await store.get<string>('githubUsername')
@@ -186,15 +189,30 @@ export async function getDirectoryFiles({ path, repo, cache }: { path: string; r
   const proxyUrl = await store.get<string>('proxy')
   const proxy: Proxy | undefined = proxyUrl ? { all: proxyUrl } : undefined
   const baseUrl = `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}`
-  return readGitTreeDirectory(path, resource => fetch(`${baseUrl}${resource}`, {
+  return (resource: string, conditional: Record<string, string> = {}) => fetch(`${baseUrl}${resource}`, {
     method: 'GET',
     headers: {
+      ...conditional,
       Authorization: `Bearer ${token}`,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
     },
     proxy,
-  }), cache)
+  })
+}
+
+export async function getLatestCommit(repo: string, previous?: CommitHint) {
+  const read = await directoryRequest(repo)
+  return readLatestGitCommit('github', conditional => read('/commits?per_page=1', conditional), previous)
+}
+
+export async function getDirectoryFiles({ path, repo, cache }: { path: string; repo: string; cache?: Map<string, Promise<unknown>> }) {
+  const read = await directoryRequest(repo)
+  return readGitTreeDirectory(path, async resource => {
+    const response = await read(resource)
+    noteSyncQuota(response, 'github')
+    return response
+  }, cache)
 }
 
 export async function getFiles({ path, repo, ref }: { path: string, repo: string, ref?: string }) {
@@ -236,6 +254,7 @@ export async function getFiles({ path, repo, ref }: { path: string, repo: string
     
     try {
       const response = await fetch(url, requestOptions);
+      noteSyncQuota(response, 'github')
       if (response.status >= 200 && response.status < 300) {
         const data = await readSyncResponseJson(response, `github / ${path}`);
         // Contents omits inline data for large files (encoding: "none").
@@ -250,7 +269,7 @@ export async function getFiles({ path, repo, ref }: { path: string, repo: string
           rawHeaders.set('Accept', 'application/vnd.github.raw+json')
           const rawUrl = `https://api.github.com/repos/${encodeURIComponent(String(githubUsername))}/${encodeURIComponent(repo)}/git/blobs/${data.sha}`
           const rawResponse = await fetch(rawUrl, { ...requestOptions, headers: rawHeaders })
-          if (!rawResponse.ok) throw new Error(`github / ${path}: HTTP ${rawResponse.status}`)
+          if (!rawResponse.ok) throw syncHttpError(rawResponse, `github / ${path}`)
           const bytes = new Uint8Array(await rawResponse.arrayBuffer())
           if (typeof data.size === 'number' && bytes.length !== data.size) {
             throw syncDataError('INVALID_SCHEMA', `github / ${path}`)
@@ -260,7 +279,7 @@ export async function getFiles({ path, repo, ref }: { path: string, repo: string
         return data;
       }
       if (response.status === 404) return null
-      throw new Error(`github / ${path}: HTTP ${response.status}`)
+      throw syncHttpError(response, `github / ${path}`)
     } catch (error) {
       throw error
     }
@@ -299,7 +318,8 @@ export async function deleteFile(
     return await withGithubRepoWriteLock(String(githubUsername), repo, async () => {
       const branch = await githubMutationBranch(baseUrl, headers, proxy)
       const logicalPath = buildRemoteLogicalPath({ path, preserveWhitespace: true }).split('/').filter(Boolean).join('/')
-      const body = JSON.stringify({ sha, branch, message: `Delete ${path}` })
+      const message = await getWikiPathCommitMessage(logicalPath, { platform: 'github', repo, sha }) ?? `Delete ${path}`
+      const body = JSON.stringify({ sha, branch, message })
       const response = await recoverRemoteMutation({ beforeWrite,
         send: () => fetch(url, { method: 'DELETE', headers: new Headers(headers), body, proxy }),
         reconcile: () => reconcileGithubMutation(baseUrl, logicalPath, branch, headers, proxy, sha),
@@ -313,7 +333,6 @@ export async function deleteFile(
 
       throw new Error(`删除文件失败: ${response.status} ${response.statusText}`);
     });
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   } catch (error) {
     if (guarded) throw error
     return false
@@ -364,14 +383,13 @@ export async function getFileCommits({ path, repo }: { path: string, repo: strin
     if (response.status === 404) {
       return [];
     }
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  } catch (error) {
+  } catch {
     return false
   }
 }
 
 // 获取 Github 用户信息
-export async function getUserInfo(token?: string) {
+export async function getUserInfo(token?: string, { accountCheck = false } = {}) {
   const store = await Store.load('store.json');
   const accessToken = token || await store.get('accessToken')
   if (!accessToken) return;
@@ -405,9 +423,9 @@ export async function getUserInfo(token?: string) {
       return { data } as OctokitResponse<any>;
     }
     
-    throw new Error('获取用户信息失败');
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    throw syncHttpError(response, 'GitHub user request failed')
   } catch (error) {
+    if (accountCheck) throw error
     return false;
   }
 }
@@ -512,8 +530,7 @@ export async function createSyncRepo(name: string, isPrivate?: boolean) {
       const data = await response.json() as GithubRepoInfo;
       return data;
     }
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  } catch (error) {
+  } catch {
     return undefined;
   }
 }
@@ -554,8 +571,7 @@ export async function getRelease(): Promise<GithubRelease | false | undefined> {
     }
     
     throw new Error('获取 release 失败');
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  } catch (error) {
+  } catch {
     return false
   }
 }
@@ -610,8 +626,7 @@ export async function getReleases(options: GetReleasesOptions = {}): Promise<Git
     }
 
     throw new Error('获取 release 列表失败');
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  } catch (error) {
+  } catch {
     if (cachedReleases?.releases?.length) {
       return cachedReleases.releases;
     }

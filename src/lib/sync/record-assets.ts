@@ -1,6 +1,10 @@
-import { BaseDirectory, exists, mkdir, readFile, writeFile } from '@tauri-apps/plugin-fs'
+import { appDataDir } from '@tauri-apps/api/path'
+import { replaceSyncSnapshot } from './guarded-local-write'
+import { mapSyncReads, retrySyncRead } from './sync-recovery'
+import { BaseDirectory, exists, mkdir, readFile } from '@tauri-apps/plugin-fs'
 import { Store } from '@tauri-apps/plugin-store'
 import emitter from '@/lib/emitter'
+import { getRecordInlineImagePath, getRecordInlineImagePaths } from '@/lib/record-inline-images'
 import { recordSyncTiming } from './sync-timing'
 import {
   deleteRemoteFile,
@@ -52,7 +56,7 @@ export function getMarkLocalAssetPath(mark: RecordAssetMark): string | null {
 }
 
 export function getMarkLocalAssetPaths(mark: RecordAssetMark): string[] {
-  const paths: string[] = []
+  const paths = getRecordInlineImagePaths(mark.type, mark.content)
   const primaryPath = getMarkLocalAssetPath(mark)
   if (primaryPath) paths.push(primaryPath)
 
@@ -87,14 +91,14 @@ export async function queueRecordAssetRemoteDeletions(marks: RecordAssetMark[]) 
   await store.save()
 }
 
-async function flushPendingRecordAssetRemoteDeletions() {
+async function flushPendingRecordAssetRemoteDeletions(retainedPaths: Set<string>) {
   const store = await Store.load('store.json')
   const pending = await store.get<string[]>(PENDING_RECORD_ASSET_DELETIONS_KEY) || []
   if (pending.length === 0) return
 
   const remaining = [...pending]
   for (const path of pending) {
-    await deleteRemoteFile(path, 'data')
+    if (!retainedPaths.has(path)) await deleteRemoteFile(path, 'data')
     remaining.shift()
     await store.set(PENDING_RECORD_ASSET_DELETIONS_KEY, remaining)
     await store.save()
@@ -103,12 +107,12 @@ async function flushPendingRecordAssetRemoteDeletions() {
 
 export async function uploadRecordAssets(marks: RecordAssetMark[]) {
   const startedAt = Date.now()
-  await flushPendingRecordAssetRemoteDeletions()
-  const createCondition = await getOneDriveCreateOnlyCondition()
-
   const localPaths = Array.from(new Set(
     marks.flatMap(getMarkLocalAssetPaths)
   ))
+  const retainedInlinePaths = new Set(localPaths.filter(path => getRecordInlineImagePath(path) !== null).map(getRemoteAssetPath))
+  await flushPendingRecordAssetRemoteDeletions(retainedInlinePaths)
+  const createCondition = await getOneDriveCreateOnlyCondition()
 
   let uploaded = 0
   let skipped = 0
@@ -138,7 +142,7 @@ export async function uploadRecordAssets(marks: RecordAssetMark[]) {
   })
 }
 
-export async function downloadRecordAssets(marks: RecordAssetMark[]) {
+export async function downloadRecordAssets(marks: RecordAssetMark[], current: () => boolean = () => true) {
   const startedAt = Date.now()
   const localPaths = Array.from(new Set(
     marks.flatMap(getMarkLocalAssetPaths)
@@ -146,19 +150,21 @@ export async function downloadRecordAssets(marks: RecordAssetMark[]) {
 
   const downloadedPaths: string[] = []
 
-  for (const localPath of localPaths) {
-    if (await exists(localPath, { baseDir: BaseDirectory.AppData })) continue
-    const remotePath = getRemoteAssetPath(localPath)
-    if (!await remoteFileExists(remotePath, 'data')) continue
+  try {
+    await mapSyncReads(localPaths, async localPath => {
+      if (await exists(localPath, { baseDir: BaseDirectory.AppData })) return
+      const remotePath = getRemoteAssetPath(localPath)
+      if (!await retrySyncRead(() => remoteFileExists(remotePath, 'data'), current)) return
 
-    const content = await downloadRemoteBytes(remotePath, 'data')
-    await ensureLocalAssetDirectory(localPath)
-    await writeFile(localPath, content, { baseDir: BaseDirectory.AppData })
-    downloadedPaths.push(localPath)
-  }
-
-  if (downloadedPaths.length > 0) {
-    emitter.emit('record-assets-downloaded', { paths: downloadedPaths })
+      const content = await retrySyncRead(() => downloadRemoteBytes(remotePath, 'data'), current)
+      await ensureLocalAssetDirectory(localPath)
+      await replaceSyncSnapshot(await appDataDir(), localPath, null, content, current)
+      downloadedPaths.push(localPath)
+    }, 2)
+  } finally {
+    if (downloadedPaths.length > 0) {
+      emitter.emit('record-assets-downloaded', { paths: downloadedPaths })
+    }
   }
   recordSyncTiming('recordAssetsDownload', startedAt, {
     total: localPaths.length,

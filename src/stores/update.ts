@@ -9,7 +9,6 @@ import { checkCustomUpdates, connectCustomUpdateHost } from '@/extensions/custom
 
 export const MOBILE_UPDATE_MANIFEST_URL = 'https://download.notegen.top/updates/latest.json'
 export const ANDROID_DOWNLOAD_URL = IS_CUSTOM_BUILD ? CUSTOM_RELEASES_URL : 'https://notegen.top/download'
-export const IOS_TESTFLIGHT_URL = IS_CUSTOM_BUILD ? CUSTOM_RELEASES_URL : 'https://testflight.apple.com/join/8KjFRTCq'
 
 export interface MobileUpdateInfo {
   version: string

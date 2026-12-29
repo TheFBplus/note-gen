@@ -1,5 +1,6 @@
 'use client'
 
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import {
   NodeViewContent,
   NodeViewWrapper,
@@ -7,7 +8,7 @@ import {
   type ReactNodeViewProps,
 } from '@tiptap/react'
 import { useTranslations } from 'next-intl'
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { ResponsiveSelect } from '@/components/responsive-select'
 import { updateNodeViewOnMarkupChange } from './node-view-update'
 import {
@@ -52,9 +53,9 @@ function GitHubAlertBlockquoteView({ node, updateAttributes }: ReactNodeViewProp
   const [titleDraft, setTitleDraft] = useState(displayedTitle)
   const cancelTitleEditRef = useRef(false)
 
-  useEffect(() => {
+  if (useInputsChanged([displayedTitle])) {
     setTitleDraft(displayedTitle)
-  }, [displayedTitle])
+  }
 
   const commitTitle = () => {
     if (!alertType) return
@@ -92,7 +93,7 @@ function GitHubAlertBlockquoteView({ node, updateAttributes }: ReactNodeViewProp
           appearance="inline"
           className="markdown-alert-type-picker"
           triggerContent={<GitHubAlertIcon alertType={alertType} />}
-          showChevron={false}
+          showChevron
           options={[
             { value: NORMAL_BLOCKQUOTE_VALUE, label: t('normalQuote') },
             ...GITHUB_ALERT_TYPES.map(type => ({
@@ -120,6 +121,7 @@ function GitHubAlertBlockquoteView({ node, updateAttributes }: ReactNodeViewProp
           onFocus={(event) => event.currentTarget.select()}
           onBlur={commitTitle}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return
             if (event.key === 'Enter') {
               event.preventDefault()
               event.currentTarget.blur()

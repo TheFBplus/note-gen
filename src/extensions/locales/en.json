@@ -65,5 +65,8 @@
         "htmlEmbedDesc": "Insert interactive HTML"
       }
     }
+  },
+  "todoSubtasks": {
+    "progress": "{completed}/{total} subtasks completed"
   }
 }

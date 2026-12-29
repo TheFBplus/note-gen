@@ -1,4 +1,5 @@
 export type SyncPlatform = 'local' | 'github' | 'gitee' | 'gitlab' | 'gitea' | 's3' | 'webdav' | 'cloudFolder' | 'selfHosted'
+export type SyncProvider = SyncPlatform | 'iCloud' | 'oneDrive'
 
 export type SyncPlatformType = {
   platform: SyncPlatform
@@ -10,7 +11,7 @@ export const SYNC_PLATFORMS: SyncPlatform[] = ['local', 'github', 'gitee', 'gitl
 
 export const SYNC_PLATFORM_INFO: Record<SyncPlatform, SyncPlatformType> = {
   local: { platform: 'local', name: 'Local', icon: 'hard-drive' },
-  github: { platform: 'github', name: 'Github', icon: 'github' },
+  github: { platform: 'github', name: 'GitHub', icon: 'github' },
   gitee: { platform: 'gitee', name: 'Gitee', icon: 'gitee' },
   gitlab: { platform: 'gitlab', name: 'GitLab', icon: 'gitlab' },
   gitea: { platform: 'gitea', name: 'Gitea', icon: 'gitea' },

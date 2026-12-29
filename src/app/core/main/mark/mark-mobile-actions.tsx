@@ -1,7 +1,8 @@
 'use client'
 
+import { isUntaggedTag } from '@/lib/record-tags'
 import { useTranslations } from 'next-intl'
-import { MoreVertical, FolderOpen, File, Link2, RefreshCw, Trash2, RotateCcw, XCircle } from 'lucide-react'
+import { Volume2, VolumeX, MoreVertical, FolderOpen, File, Link2, RefreshCw, Trash2, RotateCcw, XCircle } from 'lucide-react'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,8 +16,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Mark } from '@/db/marks'
 import { Tag } from '@/db/tags'
-import { useIsMobile } from '@/hooks/use-mobile'
-import { WikiMenuItems } from '@/components/wiki/wiki-menu-items'
+import { useIsMobileApp } from '@/hooks/use-mobile'
 
 interface MarkMobileActionsProps {
   mark: Mark
@@ -26,6 +26,7 @@ interface MarkMobileActionsProps {
   isMultiSelectMode: boolean
   selectedMarkIds: Set<number>
   onTransfer: (tagId: number, e?: React.MouseEvent) => void
+  reading?: { label: string; active: boolean; toggle: () => Promise<void> }
   onCopyLink: (e?: React.MouseEvent) => void
   onRegenerateDesc: (e?: React.MouseEvent) => void
   onShowInFolder: (e?: React.MouseEvent) => void
@@ -43,6 +44,7 @@ export function MarkMobileActions({
   isMultiSelectMode,
   selectedMarkIds,
   onTransfer,
+  reading,
   onCopyLink,
   onRegenerateDesc,
   onShowInFolder,
@@ -52,7 +54,7 @@ export function MarkMobileActions({
   onDeleteForever
 }: MarkMobileActionsProps) {
   const t = useTranslations()
-  const isMobile = useIsMobile()
+  const isMobile = useIsMobileApp()
 
   // 只在移动端显示
   if (!isMobile) return null
@@ -69,7 +71,6 @@ export function MarkMobileActions({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-48">
-        {!trashState && <WikiMenuItems variant="dropdown" kind="record" id={mark.sourceId || String(mark.id)} label={(mark.desc || mark.content || mark.url || `#${mark.id}`).replace(/\s+/g, ' ').slice(0, 120)} sourceKey={`record:${mark.id}`} disabled={isMultiSelectMode} />}
         {!trashState && (
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>
@@ -85,13 +86,22 @@ export function MarkMobileActions({
                   disabled={tag.id === currentTagId}
                   onClick={(e) => onTransfer(tag.id, e)}
                 >
-                  {tag.name}
+                  {isUntaggedTag(tag) ? t('record.tagging.untagged') : tag.name}
                 </DropdownMenuItem>
               ))}
             </DropdownMenuSubContent>
           </DropdownMenuSub>
         )}
         
+        {reading && (
+          <DropdownMenuItem onClick={event => {
+            event.stopPropagation()
+            void reading.toggle()
+          }}>
+            {reading.active ? <VolumeX /> : <Volume2 />}
+            {reading.label}
+          </DropdownMenuItem>
+        )}
         <DropdownMenuItem 
           disabled={isMultiSelectMode || !mark.url}
           onClick={(e) => onCopyLink(e)}

@@ -1,3 +1,5 @@
+import { parseTodoSubtasks, type TodoSubtask } from '@/extensions/todo-subtasks/model'
+export type { TodoSubtask } from '@/extensions/todo-subtasks/model'
 import type { Mark } from "@/db/marks"
 import type { Priority } from "./todo-form"
 
@@ -7,15 +9,6 @@ export type ParsedTodoMark = {
   completed: boolean
   priority: Priority
   subtasks: TodoSubtask[]
-}
-
-export type TodoSubtask = {
-  id: string
-  title: string
-  completed: boolean
-  order: number
-  createdAt: number
-  updatedAt: number
 }
 
 export type MarkListItemContent = {
@@ -34,31 +27,16 @@ const DEFAULT_TODO: ParsedTodoMark = {
   subtasks: [],
 }
 
-function parseTodoSubtasks(value: unknown): TodoSubtask[] {
-  if (!Array.isArray(value)) return []
-  const seen = new Set<string>()
-  return value.flatMap((item, index) => {
-    if (!item || typeof item !== 'object') return []
-    const candidate = item as Partial<TodoSubtask>
-    const id = typeof candidate.id === 'string' && candidate.id.trim() ? candidate.id.trim() : ''
-    const title = typeof candidate.title === 'string' ? candidate.title.trim() : ''
-    if (!id || !title || seen.has(id)) return []
-    seen.add(id)
-    const now = Date.now()
-    return [{
-      id,
-      title,
-      completed: candidate.completed === true,
-      order: Number.isInteger(candidate.order) && Number(candidate.order) >= 0 ? Number(candidate.order) : index,
-      createdAt: typeof candidate.createdAt === 'number' ? candidate.createdAt : now,
-      updatedAt: typeof candidate.updatedAt === 'number' ? candidate.updatedAt : now,
-    }]
-  }).sort((left, right) => left.order - right.order || left.id.localeCompare(right.id))
+const displayEntities: Record<string, string> = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
 }
 
 function compactText(value?: string) {
   return value
-    ?.replace(/&#(x[\da-f]+|\d+);/gi, (entity, code) => {
+    // Decode a single layer for plain-text previews. Keep the saved Markdown intact.
+    ?.replace(/&(amp|lt|gt|quot|apos|nbsp|#(?:x[\da-f]+|\d+));/gi, (entity, name: string) => {
+      if (!name.startsWith('#')) return displayEntities[name.toLowerCase()]
+      const code = name.slice(1)
       const codePoint = code[0].toLowerCase() === 'x'
         ? Number.parseInt(code.slice(1), 16)
         : Number.parseInt(code, 10)
@@ -66,7 +44,6 @@ function compactText(value?: string) {
         ? String.fromCodePoint(codePoint)
         : entity
     })
-    .replace(/&nbsp;/gi, ' ')
     .replace(/\u00a0/g, ' ')
     .replace(/\s+/g, ' ')
     .trim() || ''
@@ -84,22 +61,61 @@ function splitTitleAndPreview(value?: string) {
   return { title, preview }
 }
 
-export function parseTodoMarkContent(mark: Mark): ParsedTodoMark {
+export function parseTodoMarkContent(mark: Mark, { preserveFormatting = false } = {}): ParsedTodoMark {
   try {
-    const parsed = JSON.parse(mark.content || '{}')
+    const parsed = JSON.parse(mark.content || '{}') as Partial<ParsedTodoMark>
+    const title = typeof parsed.title === 'string' ? parsed.title : mark.desc || ''
+    const description = typeof parsed.description === 'string' ? parsed.description : ''
+    const priority = parsed.priority === 'low' || parsed.priority === 'high' ? parsed.priority : 'medium'
     return {
-      title: compactText(parsed.title) || compactText(mark.desc),
-      description: compactText(parsed.description),
+      title: preserveFormatting ? title : compactText(title) || compactText(mark.desc),
+      description: preserveFormatting ? description : compactText(description),
       completed: Boolean(parsed.completed),
-      priority: parsed.priority || 'medium',
+      priority,
       subtasks: parseTodoSubtasks(parsed.subtasks),
     }
   } catch {
     return {
       ...DEFAULT_TODO,
-      title: compactText(mark.desc),
+      title: preserveFormatting ? mark.desc || '' : compactText(mark.desc),
     }
   }
+}
+
+export function getRecordBodyMarkdown(mark: Mark): string {
+  if (mark.type === 'todo') return parseTodoMarkContent(mark, { preserveFormatting: true }).description
+  return mark.content || (mark.type === 'text' ? mark.desc || '' : '')
+}
+
+export function canEditRecordDescription(mark: Pick<Mark, 'type' | 'deleted'>): boolean {
+  return mark.deleted !== 1 && mark.type !== 'text' && mark.type !== 'todo'
+}
+
+export function patchTodoMarkContent(mark: Mark, changes: Partial<ParsedTodoMark>): Mark {
+  if (Object.keys(changes).length === 0) return mark
+
+  let existing: Record<string, unknown> = {}
+  try {
+    const parsed: unknown = JSON.parse(mark.content || '{}')
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) existing = { ...parsed }
+  } catch {
+    // Legacy records can have only a display title.
+  }
+
+  return {
+    ...mark,
+    desc: changes.title === undefined ? mark.desc : changes.title.trim(),
+    content: JSON.stringify({ ...existing, ...changes }),
+  }
+}
+
+export function replaceRecordBodyMarkdown(mark: Mark, content: string): Mark {
+  if (mark.type === 'todo') return patchTodoMarkContent(mark, { description: content })
+  if (mark.type === 'text') return { ...mark, content, desc: content }
+  if (mark.type === 'recording' && (!mark.desc || mark.desc === mark.content?.trim().slice(0, 100))) {
+    return { ...mark, content, desc: content.trim().slice(0, 100) }
+  }
+  return { ...mark, content }
 }
 
 export function getMarkListItemContent(mark: Mark): MarkListItemContent {

@@ -2,22 +2,14 @@
 
 import { Editor } from '@tiptap/react'
 import { TextSelection } from '@tiptap/pm/state'
-import { useState, useCallback, useEffect, useRef } from 'react'
-import { Search, X, ChevronDown, ChevronUp, Replace, ReplaceAll } from 'lucide-react'
+import { useTranslations } from 'next-intl'
+import { useState, useCallback, useEffect, useLayoutEffect, useRef } from 'react'
+import { Search, X, ChevronDown, ChevronUp, Replace } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Drawer, DrawerContent, DrawerHeader, DrawerTitle } from '@/components/ui/drawer'
 import { isMobileDevice } from '@/lib/check'
-
-// 搜索替换存储类型
-interface SearchAndReplaceStorage {
-  searchTerm: string
-  replaceTerm: string
-  results: { from: number; to: number }[]
-  resultIndex: number
-  caseSensitive: boolean
-}
 
 interface SearchReplacePanelProps {
   editor: Editor
@@ -28,8 +20,8 @@ interface SearchReplacePanelProps {
 }
 
 // 获取搜索替换存储的辅助函数
-function getSearchAndReplaceStorage(editor: Editor): SearchAndReplaceStorage | undefined {
-  return (editor.storage as any).searchAndReplace
+function getSearchAndReplaceStorage(editor: Editor) {
+  return editor.storage.searchAndReplace
 }
 
 // 辅助函数来运行搜索替换命令
@@ -40,17 +32,6 @@ function setSearchTerm(editor: Editor, term: string) {
     if (storage) {
       storage.searchTerm = term
       editor.view.dispatch(editor.state.tr)
-    }
-  } catch {
-    // 忽略错误
-  }
-}
-
-function setReplaceTerm(editor: Editor, term: string) {
-  try {
-    const storage = getSearchAndReplaceStorage(editor)
-    if (storage) {
-      storage.replaceTerm = term
     }
   } catch {
     // 忽略错误
@@ -130,42 +111,23 @@ function prevResult(editor: Editor) {
   }
 }
 
-function replaceCurrent(editor: Editor) {
+function replaceCurrent(editor: Editor, replacement: string) {
   if (!editor.isEditable) return
-  try {
-    const storage = getSearchAndReplaceStorage(editor)
-    if (storage && storage.results.length > 0 && storage.replaceTerm) {
-      const { from, to } = storage.results[storage.resultIndex]
-      editor.view.dispatch(
-        editor.state.tr.insertText(storage.replaceTerm, from, to)
-      )
-      storage.searchTerm = storage.searchTerm
-      editor.view.dispatch(editor.state.tr)
-    }
-  } catch {
-    // 忽略错误
-  }
+  const storage = getSearchAndReplaceStorage(editor)
+  const result = storage?.results[storage.resultIndex]
+  if (!result) return
+  editor.view.dispatch(editor.state.tr.insertText(replacement, result.from, result.to))
 }
 
-function replaceAll(editor: Editor) {
+function replaceAll(editor: Editor, replacement: string) {
   if (!editor.isEditable) return
-  try {
-    const storage = getSearchAndReplaceStorage(editor)
-    if (storage && storage.results.length > 0 && storage.replaceTerm) {
-      for (let i = storage.results.length - 1; i >= 0; i--) {
-        const { from, to } = storage.results[i]
-        editor.view.dispatch(
-          editor.state.tr.insertText(storage.replaceTerm, from, to)
-        )
-      }
-      storage.searchTerm = ''
-      storage.results = []
-      storage.resultIndex = 0
-      editor.view.dispatch(editor.state.tr)
-    }
-  } catch {
-    // 忽略错误
+  const storage = getSearchAndReplaceStorage(editor)
+  if (!storage?.results.length) return
+  const transaction = editor.state.tr
+  for (const { from, to } of [...storage.results].reverse()) {
+    transaction.insertText(replacement, from, to)
   }
+  editor.view.dispatch(transaction)
 }
 
 // 直接清除搜索状态
@@ -184,6 +146,8 @@ function clearSearch(editor: Editor) {
 }
 
 export function SearchReplacePanel({ editor, readOnly = false, open, focusRequest, onOpenChange }: SearchReplacePanelProps) {
+  const t = useTranslations('editor.controls')
+  const panelRef = useRef<HTMLDivElement>(null)
   const [searchText, setSearchText] = useState('')
   const [replaceText, setReplaceText] = useState('')
   const [caseSensitive, setCaseSensitive] = useState(false)
@@ -242,10 +206,13 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
 
   useEffect(() => {
     if (!editor || !open) return
-    const storage = getSearchAndReplaceStorage(editor)
-    const activeSearchTerm = storage?.searchTerm || ''
-    if (activeSearchTerm) setSearchText(activeSearchTerm)
-    updateResults()
+    const frame = requestAnimationFrame(() => {
+      const storage = getSearchAndReplaceStorage(editor)
+      const activeSearchTerm = storage?.searchTerm || ''
+      if (activeSearchTerm) setSearchText(activeSearchTerm)
+      updateResults()
+    })
+    return () => cancelAnimationFrame(frame)
   }, [editor, open, updateResults])
 
   useEffect(() => {
@@ -258,16 +225,16 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
   // 替换当前
   const handleReplace = useCallback(() => {
     if (!editor) return
-    replaceCurrent(editor)
+    replaceCurrent(editor, replaceText)
     updateResults()
-  }, [editor, updateResults])
+  }, [editor, replaceText, updateResults])
 
   // 替换全部
   const handleReplaceAll = useCallback(() => {
     if (!editor) return
-    replaceAll(editor)
+    replaceAll(editor, replaceText)
     updateResults()
-  }, [editor, updateResults])
+  }, [editor, replaceText, updateResults])
 
   // 查找上一个
   const handlePrev = useCallback(() => {
@@ -329,14 +296,6 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
     }, 0)
   }, [editor, updateResults])
 
-  // 替换文本变化
-  const handleReplaceChange = useCallback((value: string) => {
-    setReplaceText(value)
-    if (editor) {
-      setReplaceTerm(editor, value)
-    }
-  }, [editor])
-
   // 大小写切换
   const handleCaseSensitiveToggle = useCallback(() => {
     const newValue = !caseSensitive
@@ -350,11 +309,33 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
     updateResults()
   }, [editor, caseSensitive, searchText, updateResults])
 
+  useLayoutEffect(() => {
+    const panel = panelRef.current
+    if (!open || !panel || isMobile || editor.isDestroyed) return
+    const root = editor.view.dom.closest('.editor-scroll-container')
+    if (!root) return
+    const position = () => {
+      const rect = root.getBoundingClientRect()
+      panel.style.width = Math.min(416, Math.max(280, rect.width - 24)) + 'px'
+      panel.style.right = Math.max(8, window.innerWidth - rect.right + 12) + 'px'
+      panel.style.top = Math.max(8, rect.top + 12) + 'px'
+    }
+    position()
+    const observer = new ResizeObserver(position)
+    observer.observe(root)
+    window.addEventListener('resize', position)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', position)
+    }
+  }, [editor, isMobile, open])
+
   if (!open) return null
 
   const panelContent = (
     <div
       onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return
         if ((event.metaKey || event.ctrlKey) && event.key === 'f') {
           event.preventDefault()
           event.stopPropagation()
@@ -369,15 +350,16 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
       }}
     >
       <div className="flex items-center gap-2">
-        <div className="relative flex-1">
+        <div className="relative min-w-0 flex-1">
           <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
           <Input
             ref={searchInputRef}
-            placeholder="搜索..."
+            placeholder={t('search')}
+            aria-label={t('search')}
             value={searchText}
             onChange={(e) => handleSearchChange(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (!e.nativeEvent.isComposing && e.key === 'Enter') {
                 if (e.shiftKey) {
                   handlePrev()
                 } else {
@@ -392,7 +374,7 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
               <span>
                 {currentIndex + 1}/{resultCount}
               </span>
-            ) : null}
+            ) : searchText ? <span role="status">{t('noResult')}</span> : null}
           </div>
         </div>
         <Button
@@ -401,7 +383,7 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
           className="size-8"
           onClick={handlePrev}
           disabled={resultCount === 0}
-          title="上一个 (Shift+Enter)"
+          title={t('previous') + ' (Shift+Enter)'}
         >
           <ChevronUp className="w-4 h-4" />
         </Button>
@@ -411,7 +393,7 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
           className="size-8"
           onClick={handleNext}
           disabled={resultCount === 0}
-          title="下一个 (Enter)"
+          title={t('next') + ' (Enter)'}
         >
           <ChevronDown className="w-4 h-4" />
         </Button>
@@ -420,22 +402,23 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
           size="icon"
           className="size-8"
           onClick={handleClose}
-          title="关闭 (Esc)"
+          title={t('close') + ' (Esc)'}
         >
           <X className="w-4 h-4" />
         </Button>
       </div>
 
-      <div className="flex items-center gap-2 mt-2">
-        <div className="relative flex-1">
+      {!readOnly && <div className="flex flex-wrap items-center gap-2 mt-2">
+        <div className="relative min-w-0 flex-1">
           <Replace className="absolute left-2 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
           <Input
-            placeholder="替换为..."
+            placeholder={t('replacement')}
+            aria-label={t('replacement')}
             disabled={readOnly}
             value={replaceText}
-            onChange={(e) => handleReplaceChange(e.target.value)}
+            onChange={(e) => setReplaceText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (!e.nativeEvent.isComposing && e.key === 'Enter') {
                 if (e.shiftKey) {
                   handleReplaceAll()
                 } else {
@@ -443,7 +426,7 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
                 }
               }
             }}
-            className="pl-8 pr-8"
+            className="pl-8"
           />
         </div>
         <Button
@@ -451,22 +434,20 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
           size="sm"
           onClick={handleReplace}
           disabled={readOnly || resultCount === 0}
-          title="替换当前 (Enter)"
+          title={t('replaceOne') + ' (Enter)'}
         >
-          <Replace className="w-3 h-3 mr-1" />
-          替换
+          {t('replace')}
         </Button>
         <Button
           variant="outline"
           size="sm"
           onClick={handleReplaceAll}
           disabled={readOnly || resultCount === 0}
-          title="替换全部 (Shift+Enter)"
+          title={t('replaceAll') + ' (Shift+Enter)'}
         >
-          <ReplaceAll className="w-3 h-3 mr-1" />
-          全部
+          {t('all')}
         </Button>
-      </div>
+      </div>}
 
       <div className="flex items-center gap-2 mt-2 pt-1">
         <label className="flex items-center gap-2 rounded-md px-1 py-1 text-xs text-muted-foreground cursor-pointer hover:bg-muted/50">
@@ -474,7 +455,7 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
             checked={caseSensitive}
             onCheckedChange={handleCaseSensitiveToggle}
           />
-          <span>区分大小写</span>
+          <span>{t('matchCase')}</span>
         </label>
       </div>
     </div>
@@ -489,7 +470,7 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
       >
         <DrawerContent className="max-h-[80vh]">
           <DrawerHeader>
-            <DrawerTitle>搜索和替换</DrawerTitle>
+            <DrawerTitle>{t('findReplace')}</DrawerTitle>
           </DrawerHeader>
           <div className="px-4 pb-6">
             {panelContent}
@@ -500,8 +481,8 @@ export function SearchReplacePanel({ editor, readOnly = false, open, focusReques
   }
 
   return (
-    <div className="fixed top-24 left-1/2 -translate-x-1/2 z-50">
-      <div className="bg-background border border-border rounded-lg shadow-lg p-3 min-w-96">
+    <div ref={panelRef} className="fixed right-4 top-14 z-50 max-w-[calc(100vw-1rem)]">
+      <div className="editor-panel p-3">
         {panelContent}
       </div>
     </div>

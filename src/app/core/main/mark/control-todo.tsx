@@ -1,3 +1,4 @@
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { TooltipButton } from "@/components/tooltip-button"
 import { Button } from "@/components/ui/button"
 import { useTranslations } from 'next-intl'
@@ -19,19 +20,20 @@ import {
   DrawerTitle,
   DrawerTrigger,
 } from "@/components/ui/drawer"
+import { toast } from '@/hooks/use-toast'
 import { insertMark } from "@/db/marks"
 import useTagStore from "@/stores/tag"
 import { CheckSquare } from "lucide-react"
 import { useState, useCallback, useEffect, useRef } from "react"
 import emitter from "@/lib/emitter"
-import { useIsMobile } from '@/hooks/use-mobile'
+import { useIsMobileApp } from '@/hooks/use-mobile'
 import { isMobileDevice as checkIsMobileDevice } from '@/lib/check'
 import { TodoForm, TodoFormData } from "./todo-form"
 import { useRecordCompletion } from './use-record-completion'
 import useSettingStore from '@/stores/setting'
 import { getRecordSaveTagIdFromTags } from '@/lib/record-save-target'
 
-export function ControlTodo() {
+export function ControlTodo({ shortcut }: { shortcut?: string } = {}) {
   const t = useTranslations();
   const [open, setOpen] = useState(false);
   const [formData, setFormData] = useState<TodoFormData>({
@@ -39,7 +41,7 @@ export function ControlTodo() {
     description: '',
     priority: 'medium'
   })
-  const isMobile = useIsMobile() || checkIsMobileDevice()
+  const isMobile = useIsMobileApp() || checkIsMobileDevice()
   const titleInputRef = useRef<HTMLInputElement | null>(null)
   const completeRecord = useRecordCompletion()
 
@@ -47,11 +49,26 @@ export function ControlTodo() {
   const [creatingTag, setCreatingTag] = useState(false)
   const [selectedTagId, setSelectedTagId] = useState<number>(currentTagId)
 
-  async function handleSuccess() {
-    if (creatingTag || !formData.title.trim()) {
-      return
-    }
+  const submitting = useRef(false)
+  const [saving, setSaving] = useState(false)
 
+  const canSubmit = !creatingTag && !saving && !!formData.title.trim() && tags.some(tag => tag.id === selectedTagId)
+
+  async function handleSuccess() {
+    if (!canSubmit || submitting.current) return
+    submitting.current = true
+    setSaving(true)
+    try {
+      await createTodo()
+    } catch (error) {
+      toast({ title: t('common.error'), description: String(error), variant: 'destructive' })
+    } finally {
+      submitting.current = false
+      setSaving(false)
+    }
+  }
+
+  async function createTodo() {
     const todoData = {
       title: formData.title.trim(),
       description: formData.description.trim(),
@@ -68,18 +85,17 @@ export function ControlTodo() {
     })
     const markId = Number(result.lastInsertId || 0) || null
 
-    await completeRecord({
-      markId,
-      tagId: selectedTagId,
-      typeLabel: t('record.mark.type.todo'),
-    })
-
     setFormData({
       title: '',
       description: '',
       priority: 'medium'
     })
     setOpen(false)
+    await completeRecord({
+      markId,
+      tagId: selectedTagId,
+      typeLabel: t('record.mark.type.todo'),
+    })
   }
 
   const handleOpen = useCallback(() => {
@@ -87,7 +103,7 @@ export function ControlTodo() {
   }, [])
 
   const handleOpenChange = useCallback((open: boolean) => {
-    setOpen(open)
+    if (!submitting.current) setOpen(open)
   }, [])
 
   useEffect(() => {
@@ -98,11 +114,10 @@ export function ControlTodo() {
   }, [handleOpen])
 
   // Sync selectedTagId with currentTagId when dialog opens
+  if (useInputsChanged([open]) && !open) setCreatingTag(false)
+
   useEffect(() => {
-    if (!open) {
-      setCreatingTag(false)
-      return
-    }
+    if (!open) return
 
     let cancelled = false
     const prepareTags = async () => {
@@ -127,12 +142,6 @@ export function ControlTodo() {
     }
   }, [fetchTags, initTags, open])
 
-  const handleDrawerAnimationEnd = useCallback((drawerOpen: boolean) => {
-    if (!drawerOpen) return
-
-    titleInputRef.current?.focus()
-  }, [])
-
   const formContent = (
     <TodoForm
       mode="create"
@@ -153,25 +162,31 @@ export function ControlTodo() {
   return (
     <>
       {isMobile ? (
-        <Drawer open={open} onOpenChange={handleOpenChange} onAnimationEnd={handleDrawerAnimationEnd}>
+        <Drawer open={open} onOpenChange={handleOpenChange}>
           <DrawerTrigger asChild>
-            <TooltipButton icon={<CheckSquare />} tooltipText={t('record.mark.type.todo')} />
+            <TooltipButton shortcut={shortcut} icon={<CheckSquare />} tooltipText={t('record.mark.type.todo')} />
           </DrawerTrigger>
-          <DrawerContent onEscapeKeyDown={event => { if (creatingTag) event.preventDefault() }}>
-            <DrawerHeader>
+          <DrawerContent
+            onOpenAutoFocus={event => {
+              event.preventDefault()
+              titleInputRef.current?.focus({ preventScroll: true })
+            }}
+            onEscapeKeyDown={event => { if (creatingTag) event.preventDefault() }}
+          >
+            <DrawerHeader className="[.mobile-keyboard-open_&]:py-2">
               <DrawerTitle>{t('record.mark.todo.title')}</DrawerTitle>
-              <DrawerDescription>
+              <DrawerDescription className="[.mobile-keyboard-open_&]:sr-only">
                 {t('record.mark.todo.description')}
               </DrawerDescription>
             </DrawerHeader>
-            <div className="px-4">
+            <div inert={saving} className="px-4">
               {formContent}
             </div>
-            <DrawerFooter>
+            <DrawerFooter className="[.mobile-keyboard-open_&]:py-2">
               <Button
                 type="submit"
                 onClick={handleSuccess}
-                disabled={creatingTag || !formData.title.trim()}
+                disabled={!canSubmit}
                 className="w-full"
               >
                 {t('record.mark.todo.save')}
@@ -182,7 +197,7 @@ export function ControlTodo() {
       ) : (
         <Dialog open={open} onOpenChange={handleOpenChange}>
           <DialogTrigger asChild>
-            <TooltipButton icon={<CheckSquare />} tooltipText={t('record.mark.type.todo')} />
+            <TooltipButton shortcut={shortcut} icon={<CheckSquare />} tooltipText={t('record.mark.type.todo')} />
           </DialogTrigger>
           <DialogContent onEscapeKeyDown={event => { if (creatingTag) event.preventDefault() }} className="min-w-full md:min-w-[650px]">
             <DialogHeader>
@@ -196,7 +211,7 @@ export function ControlTodo() {
               <Button
                 type="submit"
                 onClick={handleSuccess}
-                disabled={creatingTag || !formData.title.trim()}
+                disabled={!canSubmit}
               >
                 {t('record.mark.todo.save')}
               </Button>

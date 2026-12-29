@@ -1,5 +1,7 @@
 'use client'
 
+import { isUntaggedTag } from '@/lib/record-tags'
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { TooltipButton } from "@/components/tooltip-button"
 import { useTranslations } from 'next-intl'
 import { invoke } from "@tauri-apps/api/core"
@@ -23,9 +25,7 @@ import { Card, CardContent } from "@/components/ui/card"
 import { useRef } from "react";
 import { ScreenshotImage } from "note-gen/screenshot"
 import { BaseDirectory, exists, mkdir, writeFile } from "@tauri-apps/plugin-fs"
-import Cropper from 'cropperjs';
-import 'cropperjs/dist/cropper.css';
-import './crop.css'
+import type { createScreenshotCropper } from './screenshot-cropper'
 import Image from 'next/image'
 import useTagStore from "@/stores/tag"
 import useMarkStore from "@/stores/mark"
@@ -66,8 +66,6 @@ function cleanupPreviewGeneration(generationId: string) {
   })
 }
 const SCREEN_CAPTURE_PERMISSION_REQUIRED = 'SCREEN_CAPTURE_PERMISSION_REQUIRED'
-const TITLE_BAR_HEIGHT_PX = 36
-const DEFAULT_CROP_BOX_RATIO = 0.5
 
 function isWindowScreenshot(file: ScreenshotImage) {
   return (file.source || 'window') === 'window'
@@ -89,45 +87,7 @@ function bytesToBase64(bytes: Uint8Array) {
   return btoa(binary)
 }
 
-function getCroppedPngBytes(cropper: Cropper) {
-  return new Promise<Uint8Array>((resolve, reject) => {
-    const canvas = cropper.getCroppedCanvas()
-
-    if (!canvas) {
-      reject(new Error('No screenshot area selected'))
-      return
-    }
-
-    canvas.toBlob(async (blob) => {
-      if (!blob) {
-        reject(new Error('Unable to export screenshot'))
-        return
-      }
-
-      const arrayBuffer = await blob.arrayBuffer()
-      resolve(new Uint8Array(arrayBuffer))
-    }, 'image/png')
-  })
-}
-
-function setCenteredDefaultCropBox(cropper: Cropper) {
-  const canvasData = cropper.getCanvasData()
-  const width = canvasData.width * DEFAULT_CROP_BOX_RATIO
-  const height = canvasData.height * DEFAULT_CROP_BOX_RATIO
-
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-    return
-  }
-
-  cropper.setCropBoxData({
-    left: canvasData.left + (canvasData.width - width) / 2,
-    top: canvasData.top + (canvasData.height - height) / 2,
-    width,
-    height,
-  })
-}
-
-export function ControlScan() {
+export function ControlScan({ shortcut }: { shortcut?: string } = {}) {
   const t = useTranslations();
   const [open, setOpen] = useState(false)
   const [selectedImageSrc, setSelectedImageSrc] = useState('')
@@ -138,8 +98,8 @@ export function ControlScan() {
   const [isPinning, setIsPinning] = useState(false)
   const pinningRef = useRef(false)
   const pinOwnsFocusRef = useRef(false)
-  const cropperRef = useRef<Cropper | null>(null);
-  const cropBoxRef = useRef<Element | null>(null)
+  const cropperRef = useRef<ReturnType<typeof createScreenshotCropper> | null>(null)
+  const imageRef = useRef<HTMLImageElement>(null)
   const openRef = useRef(open)
   const captureRequestIdRef = useRef(0)
   const screenshotTaskRef = useRef<Promise<void>>(Promise.resolve())
@@ -209,32 +169,6 @@ export function ControlScan() {
     }
   }, [cleanupTempScreenshots])
 
-  function initCropper() {
-    cropperRef.current?.destroy()
-    cropperRef.current = null
-    cropBoxRef.current?.removeEventListener('dblclick', cropEnd)
-    cropBoxRef.current = null
-    const image = document.getElementById('cropper') as HTMLImageElement;
-    if (!image) return
-    cropperRef.current = new Cropper(image, {
-      background: false,
-      viewMode: 1,
-      responsive: true,
-      autoCropArea: DEFAULT_CROP_BOX_RATIO,
-      toggleDragModeOnDblclick: false
-    });
-    window.setTimeout(() => {
-      if (cropperRef.current) {
-        setCenteredDefaultCropBox(cropperRef.current)
-      }
-
-      const cropBox = document.querySelector('.cropper-crop-box')
-      if (!cropBox) return
-      cropBox.addEventListener('dblclick', cropEnd)
-      cropBoxRef.current = cropBox
-    }, 100)
-  }
-
   const refreshScreenshotSources = useCallback(async () => {
     if (!openRef.current) {
       return
@@ -295,7 +229,7 @@ export function ControlScan() {
   const processSavedScreenshot = useCallback(async (
     savedMark: Mark,
     queueId: string,
-    bytes: Uint8Array,
+    bytes: Uint8Array<ArrayBuffer>,
     filename: string,
   ) => {
     let nextMark = savedMark
@@ -382,7 +316,7 @@ export function ControlScan() {
     try {
       const queueId = uuid()
       const filename = `${queueId}.png`
-      const bytes = await getCroppedPngBytes(cropperRef.current)
+      const bytes = await cropperRef.current.pngBytes()
       const isScreenshotFolderExists = await exists(SCREENSHOT_DIR, { baseDir: BaseDirectory.AppData})
 
       if (!isScreenshotFolderExists) {
@@ -459,7 +393,7 @@ export function ControlScan() {
     pinningRef.current = true
     setIsPinning(true)
     try {
-      const bytes = await getCroppedPngBytes(cropper)
+      const bytes = await cropper.pngBytes()
       if (!openRef.current) return
       await invoke('pin_screenshot', { pngBase64: bytesToBase64(bytes) })
       pinOwnsFocusRef.current = true
@@ -477,18 +411,14 @@ export function ControlScan() {
     }
   }, [handleOpenChange, t])
 
-  useEffect(() => {
+  if (useInputsChanged([open])) {
     if (!open) {
-      cropperRef.current?.destroy()
-      cropperRef.current = null
-      cropBoxRef.current?.removeEventListener('dblclick', cropEnd)
-      cropBoxRef.current = null
       setFiles((currentFiles) => (currentFiles.length > 0 ? [] : currentFiles))
       setSelectedImageSrc((currentSrc) => (currentSrc ? '' : currentSrc))
       setCaptureError((currentError) => (currentError ? '' : currentError))
       setIsCapturing(false)
     }
-  }, [cropEnd, open])
+  }
 
   useEffect(() => () => {
     openRef.current = false
@@ -524,20 +454,10 @@ export function ControlScan() {
     }
   }, [fetchTags, initTags, open])
 
-  useEffect(() => {
-    if (!open || isCapturing) {
-      return
-    }
-
-    if (visibleFiles.length === 0) {
-      setSelectedImageSrc((currentSrc) => (currentSrc ? '' : currentSrc))
-      return
-    }
-
-    if (!visibleFiles.some((file) => file.path === selectedImageSrc)) {
-      setSelectedImageSrc(visibleFiles[0].path)
-    }
-  }, [isCapturing, open, selectedImageSrc, visibleFiles])
+  if (open && !isCapturing && !visibleFiles.some(file => file.path === selectedImageSrc)) {
+    const firstPath = visibleFiles[0]?.path ?? ''
+    if (firstPath !== selectedImageSrc) setSelectedImageSrc(firstPath)
+  }
 
   useEffect(() => {
     if (!open) {
@@ -601,31 +521,32 @@ export function ControlScan() {
     }
   }, [handleScan])
 
+  if (open && selectedSaveTagId !== selectedSaveTargetId && !tags.some(tag => tag.id === selectedSaveTagId)) {
+    setSelectedSaveTagId(selectedSaveTargetId)
+  }
+
   useEffect(() => {
-    if (!open) {
-      return
+    const image = imageRef.current
+    if (!open || !image || !selectedImageSrc || isCapturing) return
+    let cancelled = false
+    void Promise.all([import('./screenshot-cropper'), image.decode()]).then(async ([module]) => {
+      if (cancelled) return
+      const cropper = module.createScreenshotCropper(image)
+      cropperRef.current = cropper
+      await cropper.ready
+    }).catch(error => {
+      if (!cancelled) setCaptureError(String(error))
+    })
+    return () => {
+      cancelled = true
+      cropperRef.current?.destroy()
+      cropperRef.current = null
     }
-
-    setSelectedSaveTagId((currentTag) => {
-      if (currentTag && tags.some((tag) => tag.id === currentTag)) {
-        return currentTag
-      }
-
-      return selectedSaveTargetId
-    })
-  }, [open, selectedSaveTargetId, tags])
-
-  const handleCropperImageLoad = useCallback(() => {
-    window.requestAnimationFrame(() => {
-      if (open) {
-        initCropper()
-      }
-    })
-  }, [open])
+  }, [open, selectedImageSrc, isCapturing])
 
   return (
     <div className="hidden md:block">
-      <TooltipButton icon={<ScanText />} tooltipText={t('record.capture.screenshotRecordTitle')} onClick={openScreenshotDialog} />
+      <TooltipButton shortcut={shortcut} icon={<ScanText />} tooltipText={t('record.capture.screenshotRecordTitle')} onClick={openScreenshotDialog} />
       <Dialog open={open} onOpenChange={handleOpenChange}>
         <DialogContent
           className="max-w-none translate-x-0 translate-y-0 border-none bg-black p-4 text-white sm:max-w-none sm:rounded-none"
@@ -638,9 +559,9 @@ export function ControlScan() {
           }}
           style={{
             left: 0,
-            top: TITLE_BAR_HEIGHT_PX,
+            top: 'var(--title-bar-height)',
             width: '100vw',
-            height: `calc(100vh - ${TITLE_BAR_HEIGHT_PX}px)`,
+            height: 'calc(100vh - var(--title-bar-height))',
             transform: 'none',
           }}
         >
@@ -669,7 +590,7 @@ export function ControlScan() {
                     <SelectGroup>
                       {tags.map((tag) => (
                         <SelectItem key={tag.id} value={String(tag.id)}>
-                          {tag.name}
+                          {isUntaggedTag(tag) ? t('record.tagging.untagged') : tag.name}
                         </SelectItem>
                       ))}
                     </SelectGroup>
@@ -747,17 +668,20 @@ export function ControlScan() {
                   </Button>
                 </div>
               ) : selectedImageSrc ? (
-                <>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                <div
+                  className="flex size-full min-h-0 items-center justify-center overflow-hidden"
+                  onDoubleClick={event => {
+                    if (event.target instanceof Element && event.target.closest('cropper-selection')) void cropEnd()
+                  }}
+                >
                   <img
-                    id="cropper"
+                    ref={imageRef}
                     key={selectedImageSrc}
                     src={selectedImageSrc}
                     alt=""
                     className="block max-h-full max-w-full"
-                    onLoad={handleCropperImageLoad}
                   />
-                </>
+                </div>
               ) : (
                 <div className="flex max-w-md flex-col items-center gap-3 text-center text-white/80">
                   <AlertCircle className="h-8 w-8 text-amber-300" />

@@ -1,6 +1,7 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
+import { useLayoutEffect, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { CircleAlert } from 'lucide-react'
 
@@ -18,7 +19,13 @@ import {
 import useArticleStore from '@/stores/article'
 import useSettingStore from '@/stores/setting'
 import { useSelfHostedConflictStore } from '@/stores/self-hosted-conflicts'
+import { updateMergeDraft } from '@/lib/sync/merge-draft'
+import { saveNoteCopy } from '@/lib/sync/note-copy'
 import { SelfHostedConflictDialog } from './self-hosted-conflict-dialog'
+
+function draftKey(conflict: SelfHostedNoteConflictSummary) {
+  return JSON.stringify([conflict.workspaceId, conflict.localRoot, conflict.id, conflict.relativePath])
+}
 
 interface SelfHostedNoteConflictsProps {
   activeFilePath: string
@@ -39,6 +46,7 @@ export function SelfHostedNoteConflicts({
   getMarkdown,
   disabled,
 }: SelfHostedNoteConflictsProps) {
+  const copyLabel = useTranslations('syncOverview.activity')('remote')
   const t = useTranslations('syncOverview.selfHostedConflict')
   const workspacePath = useSettingStore(state => state.workspacePath)
   const method = useSettingStore(state => state.primaryBackupMethod)
@@ -55,7 +63,9 @@ export function SelfHostedNoteConflicts({
   const busyRef = useRef(false)
   const loadedRef = useRef<LoadedConflict | null>(null)
   const scopeRef = useRef({ activeFilePath, isActive, disabled, workspacePath, method, getMarkdown })
-  scopeRef.current = { activeFilePath, isActive, disabled, workspacePath, method, getMarkdown }
+  useLayoutEffect(() => {
+    scopeRef.current = { activeFilePath, isActive, disabled, workspacePath, method, getMarkdown }
+  })
 
   const describeError = useCallback((cause: unknown) => {
     const message = cause instanceof Error ? cause.message : String(cause)
@@ -84,9 +94,16 @@ export function SelfHostedNoteConflicts({
     }
   }, [])
 
-  useEffect(() => {
-    resetDialog()
-  }, [activeFilePath, disabled, isActive, method, resetDialog, workspacePath])
+  if (useInputsChanged([activeFilePath, disabled, isActive, method, workspacePath])) {
+    setSelected(null)
+    setPreview(null)
+    setLoading(false)
+    setError('')
+  }
+  useLayoutEffect(() => {
+    generationRef.current++
+    loadedRef.current = null
+  }, [activeFilePath, disabled, isActive, method, workspacePath])
 
   const loadConflict = useCallback(async (conflict: SelfHostedNoteConflictSummary) => {
     if (busyRef.current) return
@@ -151,9 +168,9 @@ export function SelfHostedNoteConflicts({
     if (requested) void loadConflict(requested)
   }, [activeFilePath, busy, conflicts, disabled, isActive, loadConflict, requestedId])
 
-  const resolve = useCallback(async (content: string) => {
+  const resolve = useCallback(async (visiblePreview: SelfHostedNoteConflictPreview | null, content: string, keepBoth = false) => {
     const loaded = loadedRef.current
-    if (!loaded || busyRef.current || !loaded.isScopeCurrent()) return
+    if (!loaded || loaded.preview !== visiblePreview || busyRef.current || !loaded.isScopeCurrent()) return
     const isCurrent = () => loaded.isScopeCurrent()
       && scopeRef.current.getMarkdown() === loaded.liveMarkdown
     busyRef.current = true
@@ -167,7 +184,21 @@ export function SelfHostedNoteConflicts({
       if (!isCurrent()) throw new Error('SELF_HOSTED_NOTE_CONFLICT_CHANGED')
       await useArticleStore.getState().flushPendingArticleSave(scopeRef.current.activeFilePath)
       if (!isCurrent()) throw new Error('SELF_HOSTED_NOTE_CONFLICT_CHANGED')
+      if (keepBoth) {
+        const copy = await saveNoteCopy(loaded.preview.relativePath, loaded.preview.remoteContent, copyLabel, isCurrent)
+        const { enqueueFileSnapshot } = await import('@/lib/self-hosted-sync/outbox')
+        if (!isCurrent()) throw new Error('SELF_HOSTED_NOTE_CONFLICT_CHANGED')
+        await enqueueFileSnapshot(copy, 'upsert', loaded.preview.workspaceId)
+        if (loaded.preview.copyOnly) {
+          if (loaded.isScopeCurrent()) {
+            resetDialog()
+            toast({ title: t('copySaved'), description: copy })
+          }
+          return
+        }
+      }
       await resolveSelfHostedNoteConflict(loaded.preview, content, isCurrent)
+      updateMergeDraft(draftKey(loaded.preview))
       // The accepted scoped update changes getMarkdown itself. After success,
       // only the navigation guard applies to dismissing this preview.
       if (loaded.isScopeCurrent()) {
@@ -187,7 +218,7 @@ export function SelfHostedNoteConflicts({
       busyRef.current = false
       if (mountedRef.current) setBusy(false)
     }
-  }, [describeError, refresh, resetDialog, t])
+  }, [copyLabel, describeError, refresh, resetDialog, t])
 
   if (!isActive || method !== 'selfHosted') return null
   const currentConflict = conflicts.find(conflict => (
@@ -210,14 +241,16 @@ export function SelfHostedNoteConflicts({
     <SelfHostedConflictDialog
       open={selected !== null}
       onOpenChange={open => { if (!open && !busyRef.current) resetDialog() }}
+      draftKey={selected ? draftKey(selected) : ''}
       relativePath={selected?.relativePath ?? ''}
       localContent={preview?.localContent ?? ''}
       remoteContent={preview?.remoteContent ?? ''}
+      copyOnly={preview?.copyOnly ?? false}
       loading={loading}
       busy={busy}
       error={error}
       onRefresh={() => { if (selected) void loadConflict(selected) }}
-      onResolve={resolve}
+      onResolve={(content, keepBoth) => resolve(preview, content, keepBoth)}
     />
   </>
 }

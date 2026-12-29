@@ -1,5 +1,6 @@
 'use client'
 
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ReactNodeViewRenderer, NodeViewWrapper, type ReactNodeViewProps } from '@tiptap/react'
 import { useTranslations } from 'next-intl'
@@ -60,19 +61,17 @@ function HtmlEmbedView({ node, editor, extension, updateAttributes, deleteNode, 
     setEditing(false)
   }), [options])
 
+  // 在输入变化的同一轮渲染清除旧结果，避免新引用短暂展示前一次读取/运行状态。
+  if (useInputsChanged([file, revision, running])) {
+    setLoadedFile(null)
+    setLoadingFile(running && Boolean(file))
+    setReadError('')
+  }
   useEffect(() => {
-    if (!running || !file) {
-      setLoadedFile(null)
-      setLoadingFile(false)
-      setReadError('')
-      return
-    }
+    if (!running || !file) return
     const request = ++requestId.current
     const notePath = options.getDocumentPath()
     let alive = true
-    setLoadedFile(null)
-    setReadError('')
-    setLoadingFile(true)
     void options.loadFile(notePath, file).then(html => {
       if (alive && request === requestId.current && notePath === options.getDocumentPath()) setLoadedFile({ file, notePath, code: html })
     }).catch(reason => {
@@ -104,9 +103,11 @@ function HtmlEmbedView({ node, editor, extension, updateAttributes, deleteNode, 
     return { token, html: buildEmbedDocument(code, token) }
   }, [code, revision, running])
 
-  useEffect(() => {
+  if (useInputsChanged([document])) {
     setError('')
     setReady(false)
+  }
+  useEffect(() => {
     if (!document) return
     const timeout = setTimeout(() => setError(t('timeout')), 15_000)
     const receive = (event: MessageEvent) => {

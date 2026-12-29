@@ -3,11 +3,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
-import { platform } from '@tauri-apps/plugin-os'
-import { exists, readTextFile, writeTextFile } from '@tauri-apps/plugin-fs'
+import { readTextFile } from '@tauri-apps/plugin-fs'
 import { Store } from '@tauri-apps/plugin-store'
 import { MoreHorizontal, Pin, PinOff } from 'lucide-react'
 import { useLocale, useTranslations } from 'next-intl'
+import { useDocumentMenu } from '@/hooks/use-document-menu'
+import { useDesktopTitleBar } from '@/hooks/use-desktop-title-bar'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 import {
@@ -28,7 +29,9 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { TipTapEditor } from '@/app/core/main/editor/markdown/tiptap-editor'
+import type { Editor } from '@tiptap/core'
+import dynamic from 'next/dynamic'
+import { LazyTipTapEditor } from '@/app/core/main/editor/markdown/lazy-tiptap-editor'
 import useArticleStore from '@/stores/article'
 import {
   loadEditorWindowSession,
@@ -36,13 +39,21 @@ import {
   type EditorWindowSession,
 } from '@/lib/editor-windows'
 import { prepareActiveEditorDeactivation } from '@/lib/editor-deactivation'
-import { cn } from '@/lib/utils'
+import emitter from '@/lib/emitter'
+import { saveEditorText, type EditorTextSaveState } from '@/lib/editor-text-save'
+import { WindowTitleBar } from '@/components/window-title-bar'
 import { setRuntimeWorkspaceRoot } from '@/lib/workspace'
 import { PluginCommandPalette } from '@/components/plugins/plugin-command-palette'
 import { PluginHostBridge } from '@/components/plugins/plugin-host-bridge'
-import useSettingStore, { DEVELOPER_MODE_CHANGED_EVENT } from '@/stores/setting'
+import useSettingStore, { defaultEditorTools, DEVELOPER_MODE_CHANGED_EVENT } from '@/stores/setting'
+
+const Outline = dynamic(() => import('@/app/core/main/editor/markdown/outline'), { ssr: false })
 
 export default function EditorWindowPage() {
+  useDocumentMenu()
+  const [visualEditor, setVisualEditor] = useState<Editor | null>(null)
+  const [outlineOpen, setOutlineOpen] = useState(false)
+  const toggleOutline = useCallback(() => setOutlineOpen(open => !open), [])
   const t = useTranslations('editorWindow')
   const tEditor = useTranslations('editor')
   const locale = useLocale()
@@ -51,7 +62,7 @@ export default function EditorWindowPage() {
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [dirty, setDirty] = useState(false)
-  const [isMacOS, setIsMacOS] = useState(false)
+  const system = useDesktopTitleBar()
   const [alwaysOnTop, setAlwaysOnTop] = useState(false)
   const [pluginSettingsReady, setPluginSettingsReady] = useState(false)
   const [discardDialogOpen, setDiscardDialogOpen] = useState(false)
@@ -59,32 +70,38 @@ export default function EditorWindowPage() {
   const sessionRef = useRef<EditorWindowSession | null>(null)
   const contentRef = useRef('')
   const savedContentRef = useRef('')
+  const diskStateRef = useRef<EditorTextSaveState>({ content: '' })
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve())
   const saveGenerationRef = useRef(0)
+  const savingRef = useRef(false)
 
   const queueSave = useCallback((nextContent: string) => {
     const currentSession = sessionRef.current
-    if (!currentSession || nextContent === savedContentRef.current) return
+    if (!currentSession) return
     const generation = ++saveGenerationRef.current
+    savingRef.current = true
     setSaving(true)
     saveQueueRef.current = saveQueueRef.current
       .catch(() => undefined)
       .then(async () => {
-        if (!await exists(currentSession.absolutePath)) {
-          throw new Error(t('fileMissing'))
-        }
-        await writeTextFile(currentSession.absolutePath, nextContent)
+        if (nextContent === savedContentRef.current) return
+        const recoveryPath = await saveEditorText({ path: currentSession.absolutePath }, nextContent, diskStateRef.current)
         savedContentRef.current = nextContent
         if (contentRef.current === nextContent) setDirty(false)
-        setError('')
+        setError(recoveryPath
+          ? tEditor('externalSave.description', { fileName: recoveryPath.split(/[\\/]/).pop() || recoveryPath })
+          : '')
       })
       .catch(reason => {
         setError(reason instanceof Error ? reason.message : String(reason))
       })
       .finally(() => {
-        if (saveGenerationRef.current === generation) setSaving(false)
+        if (saveGenerationRef.current === generation) {
+          savingRef.current = false
+          setSaving(false)
+        }
       })
-  }, [t])
+  }, [tEditor])
 
   const handleContentChange = useCallback((nextContent: string) => {
     contentRef.current = nextContent
@@ -117,6 +134,35 @@ export default function EditorWindowPage() {
     await getCurrentWindow().destroy()
   }, [])
 
+  // Detached windows do not mount the main layout that hydrates editor preferences.
+  useEffect(() => {
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    void Store.load('store.json').then(async store => {
+      type Tool = keyof typeof defaultEditorTools
+      const pending = new Set(Object.keys(defaultEditorTools) as Tool[])
+      const stop = await store.onChange((key, value) => {
+        if (disposed || !Object.hasOwn(defaultEditorTools, key)) return
+        const name = key as Tool
+        pending.delete(name)
+        useSettingStore.setState({ [name]: typeof value === 'boolean' ? value : defaultEditorTools[name] })
+      })
+      if (disposed) return stop()
+      unlisten = stop
+      const values = await Promise.all(Array.from(pending, async key => [key, await store.get<boolean>(key)] as const))
+      if (disposed) return
+      const initial: Partial<typeof defaultEditorTools> = {}
+      for (const [key, value] of values) {
+        if (pending.has(key) && typeof value === 'boolean') initial[key] = value
+      }
+      useSettingStore.setState(initial)
+    }).catch(error => console.error('Failed to load editor preferences', error))
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [])
+
   useEffect(() => {
     let disposed = false
     let removeListener: (() => void) | undefined
@@ -141,13 +187,8 @@ export default function EditorWindowPage() {
 
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get('session')
-    setIsMacOS(platform() === 'macos')
-    if (!id) {
-      setError(t('missing'))
-      return
-    }
-
-    void loadEditorWindowSession(id).then(async storedSession => {
+    const session = id ? loadEditorWindowSession(id) : Promise.resolve(null)
+    void session.then(async storedSession => {
       if (!storedSession) {
         setError(t('missing'))
         return
@@ -157,6 +198,7 @@ export default function EditorWindowPage() {
       sessionRef.current = storedSession
       contentRef.current = initialContent
       savedContentRef.current = initialContent
+      diskStateRef.current = { content: initialContent }
       useArticleStore.setState({
         activeFilePath: storedSession.absolutePath,
         currentArticle: initialContent,
@@ -168,7 +210,7 @@ export default function EditorWindowPage() {
       setSession(storedSession)
       setContent(initialContent)
     }).catch(async reason => {
-      await removeEditorWindowSession(id).catch(() => undefined)
+      if (id) await removeEditorWindowSession(id).catch(() => undefined)
       setError(reason instanceof Error ? reason.message : String(reason))
     })
 
@@ -208,23 +250,26 @@ export default function EditorWindowPage() {
     setAlwaysOnTop(next)
   }, [alwaysOnTop])
 
-  if (error && !session) {
-    return <main className="flex min-h-screen items-center justify-center p-8 text-sm text-destructive">{error}</main>
-  }
   if (!session || content === null) {
-    return <main className="flex min-h-screen items-center justify-center"><Spinner /></main>
+    return (
+      <main className="flex h-screen flex-col bg-background">
+        <WindowTitleBar system={system}>
+          <div className="flex-1 self-stretch" data-tauri-drag-region />
+        </WindowTitleBar>
+        <div className="flex flex-1 items-center justify-center p-8">
+          {error ? <span className="text-sm text-destructive">{error}</span> : <Spinner />}
+        </div>
+      </main>
+    )
   }
 
   return (
     <main className="flex h-screen min-h-0 flex-col overflow-hidden bg-background">
-      <header
-        className={cn('flex h-9 shrink-0 items-center border-b bg-background', isMacOS ? 'pl-[70px]' : 'pl-2')}
-        data-tauri-drag-region
-      >
-        {isMacOS ? (
+      <WindowTitleBar system={system}>
+        {system === 'macos' ? (
           <div className="min-w-0 flex-1 self-stretch" data-tauri-drag-region />
         ) : (
-          <span className="min-w-0 flex-1 truncate text-center text-xs text-muted-foreground" title={session.absolutePath} data-tauri-drag-region>
+          <span className="min-w-0 flex-1 truncate pl-2 text-center text-xs text-muted-foreground" title={session.absolutePath} data-tauri-drag-region>
             {session.tab.name}{saving ? ` · ${t('saving')}` : dirty ? ` · ${t('unsaved')}` : ''}
           </span>
         )}
@@ -238,6 +283,9 @@ export default function EditorWindowPage() {
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               <DropdownMenuGroup>
+                <DropdownMenuItem onClick={() => emitter.emit('editor-reload-from-disk', { path: session.absolutePath })}>
+                  {tEditor('diskReload.action')}
+                </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => void toggleAlwaysOnTop()}>
                   {alwaysOnTop ? t('unpin') : t('pin')}
                 </DropdownMenuItem>
@@ -249,19 +297,36 @@ export default function EditorWindowPage() {
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
-      </header>
+      </WindowTitleBar>
 
       {error && <div className="border-b px-3 py-2 text-xs text-destructive">{error}</div>}
       <div className="flex min-h-0 flex-1">
-        <TipTapEditor
+        <LazyTipTapEditor
           initialContent={content}
+          diskBinding={{
+            state: diskStateRef,
+            isSaving: () => savingRef.current || closingRef.current || savedContentRef.current !== contentRef.current,
+            onReload: next => {
+              savedContentRef.current = next
+              contentRef.current = next
+              setContent(next)
+              setDirty(false)
+              setError('')
+            },
+          }}
           onChange={handleContentChange}
-          placeholder={tEditor('placeholder')}
           activeFilePath={session.absolutePath}
+          onVisualEditorChange={setVisualEditor}
+          outlineInLayout
+          outlineOpen={outlineOpen && !!visualEditor}
+          onToggleOutline={toggleOutline}
           applyLayoutPreferences
           isActive
           standalone
         />
+        {visualEditor && outlineOpen && (
+          <Outline editor={visualEditor} isOpen documentKey={session.absolutePath} />
+        )}
       </div>
       <PluginHostBridge
         ready={pluginSettingsReady && Boolean(session)}

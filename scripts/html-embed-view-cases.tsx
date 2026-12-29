@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { act } from 'react'
+import { act, useLayoutEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import { NextIntlClientProvider } from 'next-intl'
 import { EditorContent, useEditor, type Editor } from '@tiptap/react'
@@ -29,10 +29,11 @@ const extension = HtmlEmbed.configure({
   },
 })
 function Harness() {
-  editor = useEditor({ immediatelyRender: false, extensions: [StarterKit, extension], content: {
+  const currentEditor = useEditor({ immediatelyRender: false, extensions: [StarterKit, extension], content: {
     type: 'doc', content: [{ type: 'htmlEmbed', attrs: { file: './demo.html', height: 300 } }],
   } })
-  return <NextIntlClientProvider locale="en" timeZone="UTC" messages={messages}><EditorContent editor={editor} /></NextIntlClientProvider>
+  useLayoutEffect(() => { editor = currentEditor }, [currentEditor])
+  return <NextIntlClientProvider locale="en" timeZone="UTC" messages={messages}><EditorContent editor={currentEditor} /></NextIntlClientProvider>
 }
 const container = document.createElement('div')
 document.body.append(container)

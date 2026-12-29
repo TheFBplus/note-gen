@@ -1,6 +1,6 @@
 'use client'
 
-import { Fragment, type ReactNode, useState } from 'react'
+import { Fragment, type ReactNode, useLayoutEffect, useRef, useState } from 'react'
 import { Check, Loader2 } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
@@ -21,7 +21,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Separator } from '@/components/ui/separator'
-import { useIsMobile } from '@/hooks/use-mobile'
+import { useIsMobileApp } from '@/hooks/use-mobile'
 import { cn } from '@/lib/utils'
 
 export type ResponsiveActionMenuItem = {
@@ -35,6 +35,7 @@ export type ResponsiveActionMenuItem = {
   selected?: boolean
   separatorBefore?: boolean
   keepOpen?: boolean
+  deferUntilClose?: boolean
   multiline?: boolean
   groupLabel?: ReactNode
 }
@@ -54,15 +55,26 @@ export function ResponsiveActionMenu({
   desktopAlign = 'end',
   desktopClassName,
 }: ResponsiveActionMenuProps) {
-  const isMobile = useIsMobile()
+  const isMobile = useIsMobileApp()
   const [open, setOpen] = useState(false)
   const [pendingKey, setPendingKey] = useState<string | null>(null)
+
+  const afterClose = useRef<ResponsiveActionMenuItem['onSelect'] | null>(null)
+  useLayoutEffect(() => () => { afterClose.current = null }, [])
 
   if (!isMobile) {
     return (
       <DropdownMenu open={open} onOpenChange={setOpen}>
         <DropdownMenuTrigger asChild>{trigger}</DropdownMenuTrigger>
-        <DropdownMenuContent align={desktopAlign} className={desktopClassName}>
+        <DropdownMenuContent align={desktopAlign} className={desktopClassName}
+          onCloseAutoFocus={event => {
+            // A menu action may already have moved focus into a child dialog.
+            const active = document.activeElement
+            if (active?.closest('[role="dialog"], [role="alertdialog"]') &&
+                event.currentTarget instanceof HTMLElement && !event.currentTarget.contains(active)) {
+              event.preventDefault()
+            }
+          }}>
           <DropdownMenuGroup>
             {items.map(item => (
               <Fragment key={item.key}>
@@ -95,9 +107,19 @@ export function ResponsiveActionMenu({
   }
 
   return (
-    <Drawer open={open} onOpenChange={setOpen}>
+    <Drawer open={open} onOpenChange={next => {
+      if (next) afterClose.current = null
+      setOpen(next)
+    }}>
       <DrawerTrigger asChild>{trigger}</DrawerTrigger>
-      <DrawerContent>
+      <DrawerContent onCloseAutoFocus={event => {
+        const action = afterClose.current
+        afterClose.current = null
+        if (!action) return
+        // Hand focus to the picker only once the menu has released it.
+        event.preventDefault()
+        void action()
+      }}>
         <DrawerHeader>
           <DrawerTitle>{title}</DrawerTitle>
         </DrawerHeader>
@@ -121,6 +143,12 @@ export function ResponsiveActionMenu({
                   item.destructive && 'mt-2',
                 )}
                 onClick={async () => {
+                  if (afterClose.current) return
+                  if (item.deferUntilClose) {
+                    afterClose.current = item.onSelect
+                    setOpen(false)
+                    return
+                  }
                   setPendingKey(item.key)
                   try {
                     await item.onSelect()

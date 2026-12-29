@@ -1,6 +1,10 @@
+import { mobileHaptic } from '@/lib/mobile-haptics'
+import { useIsMobileApp } from '@/hooks/use-mobile'
+import { scheduleInitialLoad } from '@/lib/schedule-initial-load'
 import * as React from "react"
 import { useEffect, useState } from "react"
 import { AiConfig, ModelConfig } from "../../setting/config"
+import { availableAiProviders, isNoteGenModelSelection, supportsNoteGenModels } from '@/app/model-config'
 import { Store } from "@tauri-apps/plugin-store"
 import useSettingStore from "@/stores/setting"
 import { ChevronsUpDown, X } from "lucide-react"
@@ -20,7 +24,7 @@ import {
 import { useTranslations } from "next-intl"
 import { Button } from "@/components/ui/button"
 import { TooltipButton } from "@/components/tooltip-button"
-import { NoteGenModelLabel } from '@/components/notegen-model-label'
+import { NoteGenModelLabel, noteGenModelDisplayName } from '@/components/notegen-model-label'
 
 interface GroupedModel {
   configKey: string
@@ -35,6 +39,7 @@ export function ModelSelect({
   onValueChange,
   value,
   persistSelection = true,
+  configs,
 }: {
   modelKey: string
   emptyLabel?: string
@@ -42,16 +47,16 @@ export function ModelSelect({
   onValueChange?: (model: string) => void | Promise<void>
   value?: string
   persistSelection?: boolean
+  configs?: AiConfig[]
 }) {
   const [groupedModels, setGroupedModels] = useState<GroupedModel[]>([])
   const { setCompletionModel, setEditorModel, setMarkDescModel, setPrimaryModel, setImageMethodModel, setAudioModel, setSttModel, setEmbeddingModel, setRerankingModel } = useSettingStore()
-  const [model, setModel] = useState<string>('')
+  const [localModel, setModel] = useState<string>('')
+  const model = value ?? localModel
   const [open, setOpen] = React.useState(false)
   const t = useTranslations('settings.defaultModel')
-
-  useEffect(() => {
-    if (value !== undefined) setModel(value)
-  }, [value])
+  const mobileT = useTranslations('settings.mobile')
+  const mobile = useIsMobileApp()
 
   // 获取正确的存储键名
   function getStoreKey(modelKey: string): string {
@@ -117,6 +122,8 @@ export function ModelSelect({
   // 获取需要过滤的模型类型
   function getTargetModelType(modelKey: string): string {
     switch (modelKey) {
+      case 'imageGeneration':
+        return 'image'
       case 'embedding':
         return 'embedding'
       case 'reranking':
@@ -131,14 +138,11 @@ export function ModelSelect({
     }
   }
 
-  async function initModelList() {
-    const store = await Store.load('store.json');
-    const aiConfigs = await store.get<AiConfig[]>('aiModelList')
-    if (!aiConfigs) return
+  function groupModels(aiConfigs: AiConfig[]) {
     const models: GroupedModel[] = []
     const targetModelType = getTargetModelType(modelKey)
     
-    aiConfigs.forEach(config => {
+    availableAiProviders(aiConfigs).forEach(config => {
       // 检查配置是否有效
       if (!config.baseURL) return
       
@@ -175,7 +179,14 @@ export function ModelSelect({
       }
     })
 
-    setGroupedModels(models)
+    return models
+  }
+
+  async function initModelList() {
+    const store = await Store.load('store.json');
+    const aiConfigs = await store.get<AiConfig[]>('aiModelList')
+    if (!aiConfigs) return
+    setGroupedModels(groupModels(aiConfigs))
     if (value !== undefined) {
       setModel(value)
       return
@@ -183,7 +194,7 @@ export function ModelSelect({
     
     const storeKey = getStoreKey(modelKey)
     const primaryModel = await store.get<string>(storeKey)
-    if (!primaryModel) return
+    if (!primaryModel || (!supportsNoteGenModels() && isNoteGenModelSelection(primaryModel))) return
     setPrimaryModelHandler(primaryModel)
   }
 
@@ -222,15 +233,17 @@ export function ModelSelect({
     return model === item.model.id || model === `${item.configKey}-${item.model.id}`
   }
 
+  const availableModels = configs ? groupModels(configs) : groupedModels
+
   // 查找当前选中的模型显示信息
   const findSelectedModelDisplay = () => {
-    if (!model || !groupedModels.length) return null
+    if (!model || !availableModels.length) return null
     
     // 首先尝试精确匹配（新格式的组合键）
-    const selectedItem = groupedModels.find(isModelSelected)
+    const selectedItem = availableModels.find(isModelSelected)
     
     if (selectedItem) {
-      if (selectedItem.configKey === 'note-gen-free') return <span className="truncate"><NoteGenModelLabel model={selectedItem.model.model} builtin /></span>
+      if (selectedItem.configKey === 'note-gen-free') return <span className="truncate"><NoteGenModelLabel model={selectedItem.model.model} modelType={selectedItem.model.modelType} builtin /></span>
       return `${selectedItem.model.model}(${selectedItem.configTitle})`
     }
     
@@ -238,7 +251,7 @@ export function ModelSelect({
   }
 
   // 按配置分组模型
-  const groupedByConfig = groupedModels.reduce((acc, item) => {
+  const groupedByConfig = availableModels.reduce((acc, item) => {
     if (!acc[item.configTitle]) {
       acc[item.configTitle] = []
     }
@@ -247,40 +260,41 @@ export function ModelSelect({
   }, {} as Record<string, GroupedModel[]>)
 
   useEffect(() => {
-    initModelList()
+    if (!configs) return scheduleInitialLoad(initModelList)
   }, [])
   
   return (
-    <ResponsivePopover open={open} onOpenChange={setOpen} mobileTitle={t('tooltip')}>
-      <div className="flex w-full min-w-0 gap-2 sm:w-auto">
-        <ResponsivePopoverTrigger asChild>
-          <div className="min-w-0 flex-1 overflow-hidden">
+    <ResponsivePopover open={open} onOpenChange={setOpen} mobileTitle={mobileT('chooseModel')}>
+      <div className="setting-model-picker flex w-full min-w-0 gap-2 sm:w-auto">
+        <div className="min-w-0 flex-1 overflow-hidden">
+          <ResponsivePopoverTrigger asChild>
             <Button
+              type="button"
               variant="outline"
               role="combobox"
               aria-expanded={open}
               className="w-full min-w-0 justify-between sm:w-[280px]"
             >
-              {model
+              <span className="min-w-0 truncate">{model
                 ? findSelectedModelDisplay() || t('modelUnavailable')
-                : emptyLabel || (modelKey === 'primaryModel' ? t('noModel') : t('tooltip'))}
+                : emptyLabel || (modelKey === 'primaryModel' ? t('noModel') : t('tooltip'))}</span>
               <ChevronsUpDown className="opacity-50" />
             </Button>
-          </div>
-        </ResponsivePopoverTrigger>
+          </ResponsivePopoverTrigger>
+        </div>
         <TooltipButton
           disabled={!model}
           icon={<X className="h-4 w-4" />}
           onClick={resetDefaultModel}
           variant="outline"
-          tooltipText={clearTooltip || t('tooltip')}
+          tooltipText={clearTooltip || mobileT('clearModel')}
         />
       </div>
       <ResponsivePopoverContent align="end" className="p-0">
         <Command>
-          <CommandInput placeholder={t('placeholder')} className="h-9" />
+          <CommandInput autoCorrect="off" autoCapitalize="none" spellCheck={false} aria-label={t('placeholder')} placeholder={t('placeholder')} className="h-9" />
           <CommandList>
-            <CommandEmpty>No model found.</CommandEmpty>
+            <CommandEmpty>{mobileT('noModels')}</CommandEmpty>
             {Object.entries(groupedByConfig).map(([configTitle, models]) => (
               <CommandGroup
                 key={configTitle}
@@ -288,15 +302,17 @@ export function ModelSelect({
               >
                 {models.map((item) => (
                   <CommandItem
-                    key={item.model.id}
-                    value={item.model.id}
+                    key={`${item.configKey}-${item.model.id}`}
+                    value={persistSelection ? item.model.id : `${item.configKey}-${item.model.id}`}
+                    keywords={[item.configTitle, noteGenModelDisplayName(item.model.model, item.configKey === 'note-gen-free', item.model.modelType)]}
                     data-checked={isModelSelected(item)}
                     onSelect={(currentValue) => {
-                      modelSelectChangeHandler(currentValue)
+                      if (mobile) mobileHaptic('selection')
+                      void modelSelectChangeHandler(currentValue)
                       setOpen(false)
                     }}
                   >
-                    <NoteGenModelLabel model={item.model.model} builtin={item.configKey === 'note-gen-free'} showFree />
+                    <NoteGenModelLabel model={item.model.model} modelType={item.model.modelType} builtin={item.configKey === 'note-gen-free'} showFree />
                   </CommandItem>
                 ))}
               </CommandGroup>

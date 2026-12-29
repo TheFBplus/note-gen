@@ -1,6 +1,9 @@
 'use client'
 
-import { useEffect, useId, useRef, useState } from 'react'
+import { useIsMobileApp } from '@/hooks/use-mobile'
+import { MobileConflictActions } from './mobile-conflict-actions'
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
+import { useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { CircleAlert, RefreshCw, X } from 'lucide-react'
 
@@ -14,68 +17,61 @@ import {
 } from '@/components/responsive-dialog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { Field, FieldDescription, FieldLabel } from '@/components/ui/field'
 import { Spinner } from '@/components/ui/spinner'
-import { Textarea } from '@/components/ui/textarea'
-import { SyncContentComparison } from '@/components/sync-content-comparison'
+import { syncErrorText } from '@/stores/sync-activity'
+import { useMergeDraft } from '@/lib/sync/merge-draft'
+import { MergeEditor, SyncContentComparison } from '@/components/sync-content-comparison'
 
 interface SelfHostedConflictDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
+  draftKey: string
   relativePath: string
   localContent: string
   remoteContent: string
+  copyOnly: boolean
   loading: boolean
   busy: boolean
   error: string
   onRefresh: () => void
-  onResolve: (content: string) => Promise<void>
+  onResolve: (content: string, keepBoth?: boolean) => Promise<void>
 }
 
 export function SelfHostedConflictDialog({
   open,
   onOpenChange,
+  draftKey,
   relativePath,
   localContent,
   remoteContent,
+  copyOnly,
   loading,
   busy,
   error,
   onRefresh,
   onResolve,
 }: SelfHostedConflictDialogProps) {
+  const mobile = useIsMobileApp()
   const t = useTranslations('syncOverview.selfHostedConflict')
-  const fieldId = useId()
-  const [mergedContent, setMergedContent] = useState(localContent)
+  const a = useTranslations('syncOverview.activity')
+  const { text: mergedContent, changed, edit } = useMergeDraft(draftKey, localContent, remoteContent)
   const [resolving, setResolving] = useState(false)
   const [resolutionError, setResolutionError] = useState('')
-  const initializedPathRef = useRef<string | null>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const operationRef = useRef(false)
   const working = busy || resolving
   const visibleError = error || resolutionError
   const disabled = loading || working || Boolean(visibleError)
 
-  useEffect(() => {
-    if (!open) {
-      initializedPathRef.current = null
-      setResolutionError('')
-      return
-    }
-    if (loading || error || initializedPathRef.current === relativePath) return
+  if (useInputsChanged([open, loading, relativePath])) setResolutionError('')
 
-    initializedPathRef.current = relativePath
-    setMergedContent(localContent)
-    setResolutionError('')
-  }, [error, loading, localContent, open, relativePath])
-
-  const resolve = async (content: string) => {
+  const resolve = async (content: string, keepBoth = false) => {
     if (disabled || operationRef.current) return
     operationRef.current = true
     setResolving(true)
     setResolutionError('')
     try {
-      await onResolve(content)
+      await onResolve(content, keepBoth)
     } catch (cause) {
       setResolutionError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -91,7 +87,7 @@ export function SelfHostedConflictDialog({
       <ResponsiveDialogContent
         ref={contentRef}
         tabIndex={-1}
-        className="flex min-h-0 min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-5xl [&>[data-slot=drawer-scroll-area]]:overflow-hidden"
+        className="sync-conflict-dialog flex min-h-0 min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-5xl [&>[data-slot=drawer-scroll-area]]:overflow-hidden"
         style={{ height: 'min(54rem, calc(var(--mobile-viewport-height, 100dvh) - env(safe-area-inset-top) - 1rem))', maxHeight: 'calc(var(--mobile-viewport-height, 100dvh) - env(safe-area-inset-top) - 1rem)' }}
         showCloseButton={false}
         onOpenAutoFocus={event => {
@@ -104,7 +100,7 @@ export function SelfHostedConflictDialog({
             <ResponsiveDialogTitle>{t('title')}</ResponsiveDialogTitle>
             <Button type="button" variant="ghost" size="icon-sm" disabled={working} aria-label={t('close')} onClick={() => onOpenChange(false)}><X /></Button>
           </div>
-          <ResponsiveDialogDescription>{t('description')}</ResponsiveDialogDescription>
+          <ResponsiveDialogDescription>{copyOnly ? t('copyOnly') : t('description')}</ResponsiveDialogDescription>
           <p className="line-clamp-2 break-words text-sm text-muted-foreground [overflow-wrap:anywhere]" title={relativePath}>{relativePath}</p>
         </ResponsiveDialogHeader>
 
@@ -119,10 +115,13 @@ export function SelfHostedConflictDialog({
           {visibleError ? (
             <Alert variant="destructive">
               <CircleAlert aria-hidden="true" />
-              <AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{visibleError}</AlertDescription>
+              <AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{mobile ? syncErrorText(visibleError) : visibleError}</AlertDescription>
             </Alert>
           ) : null}
 
+          {changed && !loading && !copyOnly && <p role="alert" className="text-sm">
+            {t('draftChanged')} <Button size="sm" variant="outline" disabled={disabled} onClick={() => edit(mergedContent)}>{t('reviewDraft')}</Button>
+          </p>}
           <SyncContentComparison
             key={relativePath}
             localContent={localContent}
@@ -130,22 +129,26 @@ export function SelfHostedConflictDialog({
             localLabel={t('local')}
             remoteLabel={t('remote')}
             mergeLabel={t('merged')}
-            mergePanel={<Field data-disabled={disabled} className="min-w-0">
-              <FieldLabel htmlFor={`${fieldId}-merged`}>{t('merged')}</FieldLabel>
-              <FieldDescription id={`${fieldId}-merge-description`}>{t('mergeDescription')}</FieldDescription>
-              <Textarea
-                id={`${fieldId}-merged`}
-                value={mergedContent}
-                onChange={event => setMergedContent(event.target.value)}
-                disabled={disabled}
-                aria-describedby={`${fieldId}-merge-description`}
-                className="h-[clamp(10rem,32dvh,24rem)] min-h-40 resize-none [field-sizing:fixed]"
-              />
-            </Field>}
+            mergePanel={!loading && !copyOnly && <MergeEditor local={localContent} remote={remoteContent} value={mergedContent}
+              disabled={disabled} onChange={edit} />}
           />
         </div>
 
-        <ResponsiveDialogFooter className="m-0 grid max-h-[40%] shrink-0 grid-cols-2 gap-2 overflow-y-auto overscroll-contain border-t p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:flex sm:flex-row sm:flex-wrap [&>button]:h-auto [&>button]:min-h-9 [&>button]:min-w-0 [&>button]:whitespace-normal [&>button]:[overflow-wrap:anywhere]">
+        {mobile && open ? <MobileConflictActions
+          key={draftKey}
+          local={localContent} remote={remoteContent} merged={mergedContent}
+          busy={working || loading} disabled={disabled} changed={changed}
+          refresh={() => {
+            setResolutionError('')
+            onRefresh()
+          }}
+          actions={copyOnly ? { copy: () => void resolve(localContent, true) } : {
+            both: () => void resolve(localContent, true),
+            local: () => void resolve(localContent),
+            remote: () => void resolve(remoteContent),
+            merge: () => void resolve(mergedContent),
+          }}
+        /> : <ResponsiveDialogFooter className="m-0 grid max-h-[40%] shrink-0 grid-cols-2 gap-2 overflow-y-auto overscroll-contain border-t p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:flex sm:flex-row sm:flex-wrap [&>button]:h-auto [&>button]:min-h-9 [&>button]:min-w-0 [&>button]:whitespace-normal [&>button]:[overflow-wrap:anywhere]">
           <Button type="button" variant="ghost" disabled={loading || working} onClick={() => {
             setResolutionError('')
             onRefresh()
@@ -153,17 +156,26 @@ export function SelfHostedConflictDialog({
             <RefreshCw data-icon="inline-start" aria-hidden="true" />
             {t('refresh')}
           </Button>
-          <Button type="button" variant="outline" disabled={disabled} onClick={() => void resolve(localContent)}>
-            {t('keepLocal')}
-          </Button>
-          <Button type="button" variant="outline" disabled={disabled} onClick={() => void resolve(remoteContent)}>
-            {t('keepRemote')}
-          </Button>
-          <Button type="button" disabled={disabled} aria-busy={working} onClick={() => void resolve(mergedContent)}>
-            {working ? <Spinner data-icon="inline-start" aria-hidden="true" /> : null}
-            {t('saveMerge')}
-          </Button>
-        </ResponsiveDialogFooter>
+          {copyOnly ? (
+            <Button type="button" disabled={disabled} aria-busy={working} onClick={() => void resolve(localContent, true)}>
+              {a('remoteCopy')}
+            </Button>
+          ) : <>
+            <Button type="button" variant="outline" disabled={disabled} onClick={() => void resolve(localContent)}>
+              {t('keepLocal')}
+            </Button>
+            <Button type="button" variant="outline" disabled={disabled} onClick={() => void resolve(remoteContent)}>
+              {t('keepRemote')}
+            </Button>
+            <Button type="button" variant="outline" disabled={disabled} onClick={() => void resolve(localContent, true)}>
+              {a('both')}
+            </Button>
+            <Button type="button" disabled={disabled || changed} aria-busy={working} onClick={() => void resolve(mergedContent)}>
+              {working ? <Spinner data-icon="inline-start" aria-hidden="true" /> : null}
+              {t('saveMerge')}
+            </Button>
+          </>}
+        </ResponsiveDialogFooter>}
       </ResponsiveDialogContent>
     </ResponsiveDialog>
   )

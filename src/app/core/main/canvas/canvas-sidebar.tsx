@@ -49,7 +49,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import useCanvasStore from '@/stores/canvas'
-import type { CanvasProject, CanvasProjectType } from '@/types/canvas'
+import type { CanvasProjectSummary, CanvasProjectType } from '@/types/canvas'
 import useArticleStore from '@/stores/article'
 import useSettingStore from '@/stores/setting'
 import type {
@@ -66,9 +66,8 @@ import { uploadCanvas } from '@/lib/sync/canvas-sync'
 import { createCanvasTab, getCanvasTabPath } from './canvas-tab'
 import { setCanvasDragData } from '@/lib/canvas/canvas-dnd'
 import { parseCanvasProjectFile } from '@/lib/canvas/file-format'
-import { mermaidToCanvasDocument } from '@/lib/canvas/mermaid'
+import { MermaidCanvasParseError, mermaidToCanvasDocument } from '@/lib/canvas/mermaid'
 import { CanvasThumbnail } from './canvas-thumbnail'
-import { WikiMenuItems } from '@/components/wiki/wiki-menu-items'
 
 type CanvasSyncDisplayStatus = 'pending' | 'uploading' | 'synced' | 'failed'
 
@@ -183,7 +182,11 @@ export function CanvasActions() {
       }
     } catch (error) {
       console.error('Failed to import canvas:', error)
-      toast.error(t('import.error'))
+      toast.error(t('import.error'), {
+        description: error instanceof MermaidCanvasParseError
+          ? t(`import.mermaid.${error.reason}`, { line: error.lineNumber ?? '' })
+          : undefined,
+      })
     }
   }
 
@@ -299,8 +302,8 @@ export function CanvasSidebar() {
   const setOpenTabs = useArticleStore(state => state.setOpenTabs)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState('')
-  const [pendingDelete, setPendingDelete] = useState<CanvasProject | null>(null)
-  const [pendingPermanentDelete, setPendingPermanentDelete] = useState<CanvasProject | null>(null)
+  const [pendingDelete, setPendingDelete] = useState<CanvasProjectSummary | null>(null)
+  const [pendingPermanentDelete, setPendingPermanentDelete] = useState<CanvasProjectSummary | null>(null)
   const [processingCanvas, setProcessingCanvas] = useState<{
     id: string
     action: 'delete' | 'permanent-delete'
@@ -328,8 +331,6 @@ export function CanvasSidebar() {
       void refreshSyncConfigured()
       if (!nextState.isSyncing) void refreshSyncedVersions()
     })
-    void refreshSyncedVersions()
-    void refreshSyncConfigured()
     return () => {
       active = false
       unsubscribe()
@@ -351,7 +352,7 @@ export function CanvasSidebar() {
     })
   }, [deletedProjects, projects, sortMode, trashMode])
 
-  const getSyncStatus = (project: CanvasProject): CanvasSyncDisplayStatus => {
+  const getSyncStatus = (project: CanvasProjectSummary): CanvasSyncDisplayStatus => {
     if (uploadingCanvasId === project.id) return 'uploading'
     if (syncedVersions[project.id] === project.updatedAt) return 'synced'
     if (failedCanvasIds.has(project.id)) return 'failed'
@@ -367,7 +368,7 @@ export function CanvasSidebar() {
     setSyncedVersions(await store.get<Record<string, number>>('canvasSyncVersions') || {})
   }
 
-  const handleUpload = async (project: CanvasProject) => {
+  const handleUpload = async (project: CanvasProjectSummary) => {
     if (uploadingCanvasId) return
     setUploadingCanvasId(project.id)
     setFailedCanvasIds(current => {
@@ -418,7 +419,11 @@ export function CanvasSidebar() {
       }
     } catch (error) {
       console.error('Failed to import canvas:', error)
-      toast.error(t('import.error'))
+      toast.error(t('import.error'), {
+        description: error instanceof MermaidCanvasParseError
+          ? t(`import.mermaid.${error.reason}`, { line: error.lineNumber ?? '' })
+          : undefined,
+      })
     }
   }
 
@@ -427,7 +432,7 @@ export function CanvasSidebar() {
     if (project) await addTab(createCanvasTab(project))
   }
 
-  const handleDuplicate = async (project: CanvasProject) => {
+  const handleDuplicate = async (project: CanvasProjectSummary) => {
     const duplicate = await duplicateProject(
       project.id,
       t('duplicateTitle', { title: project.title })
@@ -458,7 +463,7 @@ export function CanvasSidebar() {
     }
   }
 
-  const handlePermanentDelete = async (project: CanvasProject) => {
+  const handlePermanentDelete = async (project: CanvasProjectSummary) => {
     if (processingCanvas) return
     const syncConfigured = await isAutoDataSyncProviderConfigured()
     if (syncConfigured) setProcessingCanvas({ id: project.id, action: 'permanent-delete' })
@@ -487,7 +492,7 @@ export function CanvasSidebar() {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        {syncState.phase === 'downloading' && syncState.affectedDomains.includes('records') && (
+        {syncState.syncMode === 'manual' && syncState.phase === 'downloading' && syncState.affectedDomains.includes('records') && (
           <div
             role="status"
             className="border-y border-border bg-muted/35 px-3 py-2 text-foreground"
@@ -641,7 +646,6 @@ export function CanvasSidebar() {
                   </ContextMenuItem>
                 </ContextMenuGroup>
               ) : (<>
-              <WikiMenuItems kind="canvas" id={project.id} label={project.title} sourceKey={`canvas:${project.id}`} />
               <ContextMenuGroup>
                 {syncConfigured && (
                   <ContextMenuItem

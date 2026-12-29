@@ -11,7 +11,8 @@ import {
   queueRecordAssetRemoteDeletions,
 } from '@/lib/sync/record-assets'
 import { getRecordImageThumbnailPath } from '@/lib/record-image-thumbnail'
-import { recordTagIds } from '@/lib/record-tags'
+import { getRecordInlineImagePath, getRecordInlineImagePaths, RECORD_INLINE_IMAGE_DIRECTORY } from '@/lib/record-inline-images'
+import { recordTagIds, UNTAGGED_NAME } from '@/lib/record-tags'
 
 export { getMarkLocalAssetPath }
 
@@ -30,17 +31,37 @@ export interface Mark {
   sourceId?: string | null
 }
 
+export type MarkUpdateSnapshot = Pick<Mark, 'type' | 'url' | 'tagId' | 'content' | 'desc' | 'createdAt'>
+
+export interface MarkUpdateOptions {
+  retainPreviousAssets?: boolean
+}
+
 const MARK_COLUMNS = 'id, tagId, type, content, url, desc, deleted, createdAt, sourceId'
+const UPDATE_MARK_SQL = 'update marks set tagId = $1, url = $2, desc = $3, content = $4, createdAt = $5 where id = $6'
+// Truncate display text inside todo JSON so completion and priority remain readable.
+export const MARK_PREVIEW_CONTENT_SQL = `case when type = 'todo' and json_valid(content) then json_set(
+  content,
+  '$.title', case when json_type(content, '$.title') = 'text' then substr(json_extract(content, '$.title'), 1, 500) end,
+  '$.description', case when json_type(content, '$.description') = 'text' then substr(json_extract(content, '$.description'), 1, 500) end
+) else substr(content, 1, 500) end`
 
 // Match the exact tag or its descendants; substr avoids LIKE wildcard surprises.
-export const RECORD_TAG_MATCH_SQL = `marks.tagId = $1 or exists (
-  select 1 from tags candidate join tags parent on parent.id = $1
-  where (candidate.id = parent.id or substr(candidate.name, 1, length(parent.name) + 1) = parent.name || '/')
-  and (candidate.id = marks.tagId or exists (
-    select 1 from record_tag_metadata metadata, json_each(metadata.tagIds) related
-    where metadata.markId = marks.id and related.value = candidate.id
-  ))
-)`
+export function recordTagMatchSql(index: number) {
+  const parameter = '$' + index
+  const membership = `select member.value from record_tag_metadata meta,
+    json_each(case when json_valid(meta.tagIds) then meta.tagIds else '[]' end) member
+    where meta.markId = marks.id`
+  const family = `select ${parameter} union select child.id from tags child join tags parent on parent.id = ${parameter}
+    where substr(child.name, 1, length(parent.name) + 1) = parent.name || '/'`
+  return `case when exists (select 1 from tags where id = ${parameter} and isLocked = 1 and name = '${UNTAGGED_NAME}')
+    then not exists (select 1 from tags where id = marks.tagId and id != ${parameter})
+      and not exists (select 1 from tags where id in (${membership}) and id != ${parameter})
+    else marks.tagId in (${family}) or exists (select 1 from (${membership}) where value in (${family}))
+    end`
+}
+
+export const RECORD_TAG_MATCH_SQL = recordTagMatchSql(1)
 
 export async function attachMarkTagIds(marks: Mark[]): Promise<Mark[]> {
   if (marks.length === 0) return marks
@@ -78,9 +99,11 @@ export async function updateRecordTags(id: number, tagIds: number[], expectedTag
   const mark = await getMarkById(id)
   if (!mark || mark.deleted) throw new Error('Record not found')
   const db = await getDb()
-  const tags = await db.select<Array<{ id: number }>>('select id from tags')
-  const valid = new Set(tags.map(tag => tag.id))
-  const next = recordTagIds({ tagId: mark.tagId, tagIds: tagIds.filter(tagId => valid.has(tagId)) })
+  const [untagged] = await db.select<Array<{ id: number }>>(
+    'select id from tags where isLocked = 1 and name = $1 order by id limit 1', [UNTAGGED_NAME],
+  )
+  if (!untagged) throw new Error('Missing record destination')
+  const next = [...new Set(tagIds.filter(tagId => tagId !== untagged.id))]
   const expected = expectedTagIds || recordTagIds(mark)
   const names = [...new Set(newNames.map(normalizeTagName))]
   const statements: RecordStatement[] = [{
@@ -90,17 +113,30 @@ export async function updateRecordTags(id: number, tagIds: number[], expectedTag
     expectedRows: 1,
   }]
   for (const name of names) statements.push({
-    sql: 'insert into tags (name) select $1 where not exists (select 1 from tags where name = $1)', values: [name],
+    sql: 'insert into tags (name) select $1 where not exists (select 1 from tags where name = $1 and id != $2)', values: [name, untagged.id],
+  })
+  // Keep the old primary when still selected. Clearing every visible label
+  // moves the record to the compatibility destination in the same transaction.
+  statements.push({
+    sql: `update marks set tagId = coalesce((
+        select id from tags where id != $4 and
+          (id in (select value from json_each($2)) or name in (select value from json_each($3)))
+        order by (id = $5) desc, id limit 1
+      ), $4) where id = $1
+      and (select count(*) from tags where id in (select value from json_each($2))) = json_array_length($2)
+      and exists (select 1 from tags where id = $4 and isLocked = 1 and name = $6)`,
+    values: [id, JSON.stringify(next), JSON.stringify(names), untagged.id, mark.tagId, UNTAGGED_NAME],
+    expectedRows: 1,
   })
   statements.push({
     sql: `insert into record_tag_metadata (markId, tagIds, updatedAt)
       select id, (select json_group_array(value) from (
         select tags.id as value from tags where tags.id in (select value from json_each($2))
-          or tags.name in (select value from json_each($3))
+          or (tags.name in (select value from json_each($3)) and tags.id != $5)
         union select marks.tagId order by value
       )), $4 from marks where id = $1
       on conflict(markId) do update set tagIds = excluded.tagIds, updatedAt = excluded.updatedAt`,
-    values: [id, JSON.stringify(next), JSON.stringify(names), Date.now()], expectedRows: 1,
+    values: [id, JSON.stringify(next), JSON.stringify(names), Date.now(), untagged.id], expectedRows: 1,
   })
   await executeRecordTransaction(statements)
   enqueueRecordsAutoSync('mark:update-tags')
@@ -117,9 +153,8 @@ async function deleteMarkLocalAsset(assetPath: string) {
   await remove(assetPath, { baseDir: BaseDirectory.AppData })
 }
 
-async function deleteMarkLocalAssets(marks: Pick<Mark, 'type' | 'url' | 'content'>[]) {
-  const assetPaths = Array.from(new Set(marks.flatMap(getMarkLocalAssetPaths)))
-  for (const assetPath of assetPaths) {
+async function deleteMarkLocalAssets(assetPaths: string[]) {
+  for (const assetPath of new Set(assetPaths)) {
     try {
       await deleteMarkLocalAsset(assetPath)
     } catch (error) {
@@ -128,8 +163,29 @@ async function deleteMarkLocalAssets(marks: Pick<Mark, 'type' | 'url' | 'content
   }
 }
 
-function enqueueRecordsAutoSync(reason: string) {
-  enqueueAutoDataSync('records', reason)
+async function deleteUnusedRecordInlineImages(marks: Pick<Mark, 'type' | 'content'>[]) {
+  const paths = new Set(marks.flatMap(mark => getRecordInlineImagePaths(mark.type, mark.content)))
+  if (!paths.size) return
+
+  try {
+    const db = await getDb()
+    const remaining = await db.select<Array<Pick<Mark, 'type' | 'content'>>>(
+      'select type, content from marks where instr(content, $1) > 0',
+      [`${RECORD_INLINE_IMAGE_DIRECTORY}/`],
+    )
+    for (const mark of remaining) {
+      for (const path of getRecordInlineImagePaths(mark.type, mark.content)) paths.delete(path)
+      if (!paths.size) return
+    }
+    await deleteMarkLocalAssets([...paths])
+  } catch (error) {
+    console.error('Failed to check remaining record image references:', error)
+  }
+}
+
+function enqueueRecordsAutoSync(reason: string, removed?: Mark[]) {
+  const sources = removed?.flatMap(mark => mark.sourceId ? [mark.sourceId] : [])
+  enqueueAutoDataSync('records', reason, 'auto', sources)
   emitter.emit('plugin-records-changed')
 }
 
@@ -152,9 +208,9 @@ async function invalidateMarkKnowledgeIndex(id: number) {
   }
 }
 
-async function removeMarkKnowledgeIndex(id: number) {
+async function removeMarkKnowledgeIndex(id: number, sourceId?: string | null) {
   const { removeKnowledgeSourceIndex } = await import('@/lib/knowledge-index')
-  await removeKnowledgeSourceIndex(`record:${id}`)
+  await removeKnowledgeSourceIndex(`record:${id}`, sourceId ? `record:${sourceId}` : sourceId)
 }
 
 function reconcileRecordKnowledgeIndex() {
@@ -197,7 +253,8 @@ export async function getMarkPreviews(id?: number) {
       id,
       tagId,
       type,
-      substr(content, 1, 500) as content,
+      ${MARK_PREVIEW_CONTENT_SQL} as content,
+      sourceId,
       url,
       substr(desc, 1, 500) as desc,
       deleted,
@@ -216,7 +273,7 @@ export async function getTrashMarkPreviews() {
       id,
       tagId,
       type,
-      substr(content, 1, 500) as content,
+      ${MARK_PREVIEW_CONTENT_SQL} as content,
       url,
       substr(desc, 1, 500) as desc,
       deleted,
@@ -228,10 +285,37 @@ export async function getTrashMarkPreviews() {
   return attachMarkTagIds(marks)
 }
 
+async function getActiveMarksBy(column: 'id' | 'sourceId', ids: readonly (string | number)[]): Promise<Mark[]> {
+  const db = await getDb()
+  const found = new Map<number | string, Mark>()
+  for (let offset = 0; offset < ids.length; offset += 400) {
+    const batch = ids.slice(offset, offset + 400)
+    const rows = await db.select<Mark[]>(
+      `select ${MARK_COLUMNS} from marks where deleted = 0 and ${column} in (${batch.map((_, i) => `$${i + 1}`).join(',')})`, batch,
+    )
+    for (const row of rows) {
+      const key = row[column]
+      if (key != null) found.set(key, row)
+    }
+  }
+  return attachMarkTagIds(ids.flatMap(id => found.get(id) ?? []))
+}
+
+export const getActiveMarksByIds = (ids: readonly number[]) => getActiveMarksBy('id', ids)
+export const getMarksBySourceIds = (keys: readonly string[]) => getActiveMarksBy('sourceId', keys)
+
 export async function getMarkById(id: number) {
   const db = await getDb()
   const marks = await db.select<Mark[]>(`select ${MARK_COLUMNS} from marks where id = $1`, [id])
   return (await attachMarkTagIds(marks))[0]
+}
+
+export async function getRecordLocatorBySourceId(sourceId: string) {
+  const db = await getDb()
+  const rows = await db.select<Array<Pick<Mark, 'id' | 'deleted'>>>(
+    'select id, deleted from marks where sourceId = $1 limit 1', [sourceId],
+  )
+  return rows[0]
 }
 
 export async function updateMarkTag(id: number, tagId: number) {
@@ -301,6 +385,34 @@ export async function insertExternalMark(mark: Partial<Mark> & { sourceId: strin
   }
 }
 
+export async function insertAndroidMarkdownMark(
+  mark: Partial<Mark> & { sourceId: string },
+  retain?: () => Promise<string>,
+) {
+  let url = mark.url
+  const db = await getDb()
+  const prefix = `${mark.sourceId}:reimport:`
+  while (true) {
+    const [previous] = await db.select<Mark[]>(
+      `select ${MARK_COLUMNS} from marks
+        where sourceId = $1 or sourceId glob $2
+        order by deleted, length(sourceId) desc, sourceId desc limit 1`,
+      [mark.sourceId, `${prefix}[0-9]*`],
+    )
+    if (previous && !previous.deleted) return { mark: previous, duplicate: true }
+
+    // Derive the next identity from the shared history so simultaneous shares
+    // de-duplicate without changing the existing recycle-bin record.
+    const generation = previous?.sourceId?.startsWith(prefix)
+      ? Number(previous.sourceId.slice(prefix.length)) : 0
+    const sourceId = previous ? `${prefix}${generation + 1}` : mark.sourceId
+    // Repeated SEND intents should not create another private file copy.
+    if (!url && retain) url = await retain()
+    const saved = await insertExternalMark({ ...mark, url, sourceId })
+    if (!saved.mark.deleted) return saved
+  }
+}
+
 export async function getAllMarks() {
   const db = await getDb();
   return attachMarkTagIds(await db.select<Mark[]>(`select ${MARK_COLUMNS} from marks order by createdAt desc`))
@@ -308,30 +420,56 @@ export async function getAllMarks() {
 
 export async function updateMark(mark: Mark) {
   const db = await getDb();
-  const previousMarks = await db.select<Mark[]>("select type, url, content from marks where id = $1", [mark.id])
+  const previousMarks = await db.select<Array<Pick<Mark, 'type' | 'url' | 'content'>>>("select type, url, content from marks where id = $1", [mark.id])
   const res = await db.execute(
-    "update marks set tagId = $1, url = $2, desc = $3, content = $4, createdAt = $5 where id = $6",
+    UPDATE_MARK_SQL,
     [mark.tagId, mark.url, mark.desc, mark.content, mark.createdAt, mark.id]
   )
-  const previousMark = previousMarks[0]
-  if (
-    previousMark &&
-    JSON.stringify(getMarkLocalAssetPaths(previousMark).sort())
-      !== JSON.stringify(getMarkLocalAssetPaths(mark).sort())
-  ) {
-    await queueRecordAssetRemoteDeletions([previousMark])
+  await finishMarkUpdate(mark, previousMarks[0])
+  return res
+}
+
+export async function updateMarkIfCurrent(
+  mark: Mark,
+  expected: MarkUpdateSnapshot,
+  { retainPreviousAssets }: MarkUpdateOptions = {},
+): Promise<boolean> {
+  const db = await getDb()
+  const result = await db.execute(
+    `${UPDATE_MARK_SQL} and deleted = 0
+     and type = $7 and url is $8 and tagId = $9 and content is $10 and desc is $11 and createdAt is $12`,
+    [mark.tagId, mark.url ?? null, mark.desc ?? null, mark.content ?? null, mark.createdAt ?? null, mark.id,
+      expected.type, expected.url ?? null, expected.tagId, expected.content ?? null, expected.desc ?? null, expected.createdAt ?? null],
+  )
+  if (result.rowsAffected !== 1) return false
+
+  // A follow-up failure does not undo the committed write.
+  await finishMarkUpdate(mark, retainPreviousAssets ? undefined : expected)
+    .catch(error => console.error('Record update follow-up failed:', error))
+  return true
+}
+
+async function finishMarkUpdate(mark: Mark, previousMark?: Pick<Mark, 'type' | 'url' | 'content'>) {
+  try {
+    if (
+      previousMark &&
+      JSON.stringify(getMarkLocalAssetPaths(previousMark).sort())
+        !== JSON.stringify(getMarkLocalAssetPaths(mark).sort())
+    ) {
+      await queueRecordAssetRemoteDeletions([previousMark])
+    }
+  } finally {
+    enqueueRecordsAutoSync('mark:update')
+    await invalidateMarkKnowledgeIndex(mark.id)
+    enqueueMarkKnowledgeIndex(mark.id)
   }
-  enqueueRecordsAutoSync('mark:update')
-  await invalidateMarkKnowledgeIndex(mark.id)
-  enqueueMarkKnowledgeIndex(mark.id)
-  return res 
 }
 
 export async function restoreMark(id: number) {
   const db = await getDb();
   const createdAt = Date.now();
   const result = await db.execute(
-    "update marks set deleted = $1, createdAt = $2 where id = $3",
+    "update marks set deleted = $1, createdAt = max(coalesce(createdAt, 0) + 1, $2) where id = $3",
     [0, createdAt, id]
   )
   enqueueRecordsAutoSync('mark:restore')
@@ -348,7 +486,7 @@ export async function delMark(id: number) {
   }
   const createdAt = Date.now();
   const result = await db.execute(
-    "update marks set deleted = $1, createdAt = $2 where id = $3",
+    "update marks set deleted = $1, createdAt = max(coalesce(createdAt, 0) + 1, $2) where id = $3",
     [1, createdAt, id]
   )
   enqueueRecordsAutoSync('mark:delete')
@@ -361,7 +499,7 @@ export async function deleteAllMarks() {
   const marks = await getAllMarks()
   const result = await db.execute("delete from marks")
   enqueueRecordsAutoSync('mark:delete-all')
-  await Promise.all(marks.map(mark => removeMarkKnowledgeIndex(mark.id)))
+  await Promise.all(marks.map(mark => removeMarkKnowledgeIndex(mark.id, mark.sourceId ?? null)))
   return result
 }
 
@@ -407,23 +545,25 @@ export async function insertMarks(marks: Partial<Mark>[]) {
 
 export async function delMarkForever(id: number) {
   const db = await getDb();
-  const marks = await db.select<Mark[]>("select type, url, content from marks where id = $1", [id])
+  const marks = await db.select<Mark[]>("select type, url, content, sourceId from marks where id = $1", [id])
   await queueRecordAssetRemoteDeletions(marks)
-  await deleteMarkLocalAssets(marks)
+  await deleteMarkLocalAssets(marks.flatMap(getMarkLocalAssetPaths).filter(path => !getRecordInlineImagePath(path)))
   const result = await db.execute("delete from marks where id = $1", [id])
-  enqueueRecordsAutoSync('mark:delete-forever')
-  await removeMarkKnowledgeIndex(id)
+  enqueueRecordsAutoSync('mark:delete-forever', result.rowsAffected === 1 ? marks : undefined)
+  await deleteUnusedRecordInlineImages(marks)
+  await removeMarkKnowledgeIndex(id, marks[0]?.sourceId ?? null)
   return result
 }
 
 export async function clearTrash() {
   const db = await getDb();
-  const marks = await db.select<Mark[]>("select id, type, url, content from marks where deleted = $1", [1])
+  const marks = await db.select<Mark[]>("select id, type, url, content, sourceId from marks where deleted = $1", [1])
   await queueRecordAssetRemoteDeletions(marks)
-  await deleteMarkLocalAssets(marks)
+  await deleteMarkLocalAssets(marks.flatMap(getMarkLocalAssetPaths).filter(path => !getRecordInlineImagePath(path)))
   const result = await db.execute("delete from marks where deleted = $1", [1])
-  enqueueRecordsAutoSync('mark:clear-trash')
-  await Promise.all(marks.map(mark => removeMarkKnowledgeIndex(mark.id)))
+  enqueueRecordsAutoSync('mark:clear-trash', result.rowsAffected === marks.length ? marks : undefined)
+  await deleteUnusedRecordInlineImages(marks)
+  await Promise.all(marks.map(mark => removeMarkKnowledgeIndex(mark.id, mark.sourceId ?? null)))
   return result
 }
 
@@ -445,18 +585,48 @@ export async function updateMarks(marks: Mark[]) {
   }
 }
 
+// Undo only the exact deletion. If sync or another action changed even one
+// target, the transaction rolls back instead of restoring a partial selection.
+export async function trashMarksWithUndo(ids: number[]) {
+  const targets = [...new Set(ids)]
+  const selection = JSON.stringify(targets)
+  const db = await getDb()
+  const [latest] = await db.select<Array<{ stamp: number | null }>>(
+    'select max(createdAt) as stamp from marks where id in (select value from json_each($1))', [selection],
+  )
+  const deletedAt = Math.max(Date.now(), (latest?.stamp ?? 0) + 1)
+  await executeRecordTransaction([{
+    sql: 'update marks set deleted = 1, createdAt = $1 where deleted = 0 and coalesce(createdAt, 0) < $1 and id in (select value from json_each($2))',
+    values: [deletedAt, selection],
+    expectedRows: targets.length,
+  }])
+  enqueueRecordsAutoSync('mark:bulk-delete')
+  await Promise.all(targets.map(id => removeMarkKnowledgeIndex(id))).catch(reconcileRecordKnowledgeIndex)
+
+  return async () => {
+    await executeRecordTransaction([{
+      sql: `update marks set deleted = 0, createdAt = $1
+        where deleted = 1 and createdAt = $2 and id in (select value from json_each($3))`,
+      values: [Math.max(Date.now(), deletedAt + 1), deletedAt, selection],
+      expectedRows: targets.length,
+    }])
+    enqueueRecordsAutoSync('mark:bulk-restore')
+    targets.forEach(enqueueMarkKnowledgeIndex)
+  }
+}
+
 export async function deleteMarks(ids: number[]) {
   const db = await getDb();
   const createdAt = Date.now();
   try {
     for (const id of ids) {
       await db.execute(
-        "update marks set deleted = $1, createdAt = $2 where id = $3",
+        "update marks set deleted = $1, createdAt = max(coalesce(createdAt, 0) + 1, $2) where id = $3",
         [1, createdAt, id]
       );
     }
     enqueueRecordsAutoSync('mark:bulk-delete')
-    await Promise.all(ids.map(removeMarkKnowledgeIndex))
+    await Promise.all(ids.map(id => removeMarkKnowledgeIndex(id)))
   } catch (error) {
     console.error('Error deleting marks:', error);
     throw error;
@@ -469,7 +639,7 @@ export async function restoreMarks(ids: number[]) {
   try {
     for (const id of ids) {
       await db.execute(
-        "update marks set deleted = $1, createdAt = $2 where id = $3",
+        "update marks set deleted = $1, createdAt = max(coalesce(createdAt, 0) + 1, $2) where id = $3",
         [0, createdAt, id]
       );
     }

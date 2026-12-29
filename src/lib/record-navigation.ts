@@ -2,7 +2,13 @@ import { isMobileDevice } from './check'
 import { useSidebarStore } from '@/stores/sidebar'
 
 type RecordRouter = {
-  push: (path: string) => void
+  replace: (path: string) => void
+}
+
+export function showRecordSidebar() {
+  const { leftSidebarVisible, setLeftSidebarTab, toggleLeftSidebar } = useSidebarStore.getState()
+  if (!leftSidebarVisible) void toggleLeftSidebar()
+  void setLeftSidebarTab('notes')
 }
 
 /**
@@ -16,16 +22,12 @@ export function handleRecordComplete(router?: RecordRouter) {
   if (isMobile) {
     // 移动端：跳转到记录页面
     if (router) {
-      router.push('/mobile/record')
+      router.replace('/mobile/record')
     } else if (typeof window !== 'undefined') {
-      window.location.href = '/mobile/record'
+      window.location.replace(new URL('/mobile/record', window.location.href))
     }
   } else {
     // 桌面端：切换到记录 tab
-    const { leftSidebarVisible, setLeftSidebarTab, toggleLeftSidebar } = useSidebarStore.getState()
-    if (!leftSidebarVisible) {
-      void toggleLeftSidebar()
-    }
-    void setLeftSidebarTab('notes')
+    showRecordSidebar()
   }
 }

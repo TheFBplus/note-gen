@@ -1,13 +1,18 @@
+import { appDataDir } from '@tauri-apps/api/path'
+import { replaceSyncSnapshot } from './guarded-local-write'
+import { mapSyncReads, retrySyncRead } from './sync-recovery'
+import { readIndexedSyncItems, type SyncReadProgress } from './sync-item-reader'
 import { BaseDirectory, exists, mkdir, readFile, writeFile } from '@tauri-apps/plugin-fs'
 import { Store } from '@tauri-apps/plugin-store'
 import { deleteFile as deleteGithubFile, getFiles as githubGetFiles, uploadFile as uploadGithubFile } from './github'
-import { deleteFile as deleteGiteeFile, getFiles as giteeGetFiles, uploadFile as uploadGiteeFile } from './gitee'
+import { deleteFile as deleteGiteeFile, getFileCommits as getGiteeFileCommits, getFiles as giteeGetFiles, uploadFile as uploadGiteeFile } from './gitee'
 import { deleteFile as deleteGitlabFile, getFileContent as gitlabGetFileContent, getFiles as gitlabGetFiles, uploadFile as uploadGitlabFile } from './gitlab'
 import { deleteFile as deleteGiteaFile, getFileContent as giteaGetFileContent, getFiles as giteaGetFiles, uploadFile as uploadGiteaFile } from './gitea'
 import { s3Delete, s3Download, s3Upload } from './s3'
 import { webdavDelete, webdavDownload, webdavUpload } from './webdav'
 import { cloudFolderDelete, cloudFolderDownload, cloudFolderUpload } from './cloud-folder'
 import { decodeBase64ToString, getRemoteFileContent, parseSyncJson, syncDataError } from './remote-file'
+import { uniqueSnapshotRows } from './snapshot-rows'
 import { getDataSyncRepoName } from './repo-utils'
 import {
   downloadRemoteBytes,
@@ -17,15 +22,18 @@ import {
   getOneDriveCreateOnlyCondition,
 } from './remote-library'
 import type { CloudFolderConfig, S3Config, WebDAVConfig, SyncPlatform } from '@/types/sync'
+import type { RecordStatement } from '@/db'
 import type { Chat, ChatType, Role } from '@/db/chats'
 import type { ConversationCompaction } from '@/db/conversation-compactions'
 import type { ConversationSyncTombstone } from '@/db/conversation-sync-state'
 import { v5 as uuidv5 } from 'uuid'
 import { recordSyncTiming } from './sync-timing'
+import { conversationArchiveAssignment, conversationArchiveFields, type ConversationArchive } from './conversation-archive'
 import { CONVERSATION_ASSETS_DIRECTORY, resolveConversationAssetPath } from '@/lib/conversation-assets'
 import { sanitizeChatUiBlocksForSync } from '@/lib/chat-ui/serialization'
-import { normalizeTagBoolean, normalizeTagSnapshot, remapRemoteProtectedTags, projectConversationTagsForRemote, type TagSyncIdentityBaseline } from '@/lib/tag-sync'
+import { createSyncTagResolver, normalizeTagBoolean, normalizeTagSnapshot, remapRemoteProtectedTags, projectConversationTagsForRemote, type TagSyncIdentityBaseline } from '@/lib/tag-sync'
 import type { Tag } from '@/db/tags'
+import { isKnowledgeSourceType, isPortableRecordSourceId } from '@/types/knowledge'
 
 export const CONVERSATION_SYNC_DIRECTORY = '.data/conversations'
 export const CONVERSATION_SYNC_INDEX_PATH = `${CONVERSATION_SYNC_DIRECTORY}/index.json`
@@ -86,7 +94,7 @@ export interface ConversationSyncCompaction {
   createdAt: number
 }
 
-export interface ConversationSyncItem {
+export interface ConversationSyncItem extends ConversationArchive {
   format: typeof CONVERSATION_SYNC_ITEM_FORMAT
   version: typeof CONVERSATION_SYNC_VERSION
   syncId: string
@@ -100,7 +108,7 @@ export interface ConversationSyncItem {
   compaction: ConversationSyncCompaction | null
 }
 
-export interface ConversationSyncIndexEntry {
+export interface ConversationSyncIndexEntry extends ConversationArchive {
   syncId: string
   syncUpdatedAt: number
   title: string
@@ -121,6 +129,7 @@ export interface ConversationSyncIndex {
 
 interface ConversationRemoteStorage {
   read: (path: string) => Promise<string | null>
+  readAtIndexCommit?: (path: string, indexContent: string) => Promise<string | null>
   write: (path: string, content: string, expectedContent?: string | null) => Promise<boolean>
   remove: (path: string) => Promise<boolean>
 }
@@ -189,6 +198,20 @@ function getConversationItemPath(syncId: string) {
   return `${CONVERSATION_SYNC_ITEMS_DIRECTORY}/${syncId}.json`
 }
 
+export function conversationSyncIndexEntry(item: ConversationSyncItem): ConversationSyncIndexEntry {
+  return {
+    syncId: item.syncId,
+    syncUpdatedAt: item.syncUpdatedAt,
+    title: item.title,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    messageCount: item.messages.length,
+    isPinned: item.isPinned,
+    ...conversationArchiveFields(item),
+    path: getConversationItemPath(item.syncId),
+  }
+}
+
 function getRemoteSha(value: unknown) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
   const sha = (value as Record<string, unknown>).sha
@@ -246,8 +269,21 @@ async function createRawConversationRemoteStorage(store: Store): Promise<Convers
 
   if (provider === 'gitee') {
     const repo = await getDataSyncRepoName('gitee')
+    let indexCommit: { content: string; ref: string } | undefined
     return {
       read: async path => decodeRemoteContent(await giteeGetFiles({ path, repo }), path),
+      readAtIndexCommit: async (path, indexContent) => {
+        if (!indexCommit || indexCommit.content !== indexContent) {
+          const commits: unknown = await getGiteeFileCommits({ path: CONVERSATION_SYNC_INDEX_PATH, repo })
+          const ref = Array.isArray(commits) ? getRemoteSha(commits[0]) : undefined
+          if (!ref || !/^[a-f0-9]{40}$/i.test(ref)) return null
+          const index = await giteeGetFiles({ path: CONVERSATION_SYNC_INDEX_PATH, repo, ref })
+          if (decodeRemoteContent(index, CONVERSATION_SYNC_INDEX_PATH)?.replace(/^\uFEFF/, '') !== indexContent) return null
+          indexCommit = { content: indexContent, ref }
+        }
+        const file = await giteeGetFiles({ path, repo, ref: indexCommit.ref })
+        return decodeRemoteContent(file, path)?.replace(/^\uFEFF/, '') ?? null
+      },
       write: async (path, content, expectedContent) => {
         const existing = await giteeGetFiles({ path, repo })
         if (expectedContent !== undefined && decodeRemoteContent(existing, path) !== expectedContent) return false
@@ -429,6 +465,7 @@ function normalizeIndexEntry(value: unknown): ConversationSyncIndexEntry | null 
     updatedAt: value.updatedAt,
     messageCount: value.messageCount,
     isPinned,
+    ...conversationArchiveFields(value),
     path: typeof value.path === 'string' ? value.path : getConversationItemPath(value.syncId),
   }
 }
@@ -441,7 +478,7 @@ export function parseConversationSyncIndex(content: string | null): Conversation
       || value.format !== CONVERSATION_SYNC_INDEX_FORMAT
       || value.version !== CONVERSATION_SYNC_VERSION
       || !Array.isArray(value.conversations)) return null
-    const conversations = value.conversations.map(normalizeIndexEntry)
+    const conversations = uniqueSnapshotRows(value.conversations, 'syncId').map(normalizeIndexEntry)
     const deleted = Array.isArray(value.deleted) ? value.deleted.map(normalizeTombstone) : []
     if (conversations.some(entry => entry === null) || deleted.some(entry => entry === null)) return null
     return {
@@ -509,15 +546,26 @@ function sanitizeRagSourceDetails(value?: string) {
   try {
     const parsed: unknown = JSON.parse(value)
     if (!Array.isArray(parsed)) return undefined
+    const pageId = (value: unknown) => typeof value === 'string' && /^(?:source|topic):[a-f0-9]{64}$/.test(value) ? value : undefined
     const sanitized = parsed.flatMap(item => {
       if (!isRecord(item)
         || typeof item.filename !== 'string'
         || typeof item.content !== 'string') return []
+      const wikiEvidence = Array.isArray(item.wikiEvidence) ? item.wikiEvidence.flatMap(page => {
+        if (!isRecord(page) || !pageId(page.pageId) || typeof page.title !== 'string' || typeof page.content !== 'string') return []
+        return [{ pageId: page.pageId, title: page.title, content: page.content, updatedAt: optionalNumber(page.updatedAt),
+          pageVersion: typeof page.pageVersion === 'string' && /^[a-f0-9]{64}:[a-f0-9]{64}$/.test(page.pageVersion) ? page.pageVersion : undefined }]
+      }) : undefined
       return [{
-        // A filename keeps the citation useful without exposing a device path.
-        filepath: item.filename,
-        filename: item.filename,
-        content: item.content,
+        // A record UUID can be resolved on another device without transferring local paths or row IDs.
+        sourceType: isKnowledgeSourceType(item.sourceType) ? item.sourceType : undefined,
+        stableId: item.sourceType === 'record' && isPortableRecordSourceId(item.stableId) ? item.stableId : undefined,
+        filepath: item.filename, filename: item.filename, content: item.content,
+        originalContentHash: typeof item.originalContentHash === 'string' && /^[a-f0-9]{64}$/.test(item.originalContentHash)
+          ? item.originalContentHash : undefined,
+        updatedAt: optionalNumber(item.updatedAt),
+        evidenceKind: item.evidenceKind === 'source' || item.evidenceKind === 'wiki' ? item.evidenceKind : undefined,
+        wikiPageId: pageId(item.wikiPageId), wikiEvidence,
       }]
     })
     return sanitized.length > 0 ? JSON.stringify(sanitized) : undefined
@@ -584,7 +632,7 @@ function normalizeSyncMessage(value: unknown): ConversationSyncMessage | null {
 function normalizeCompaction(value: unknown): ConversationSyncCompaction | null {
   if (!isRecord(value)) return null
   if (typeof value.summary !== 'string'
-    || typeof value.coveredThroughMessageSyncId !== 'string'
+    || typeof value.coveredThroughMessageSyncId !== 'string' || !value.coveredThroughMessageSyncId
     || typeof value.sourceTokenCount !== 'number'
     || typeof value.summaryTokenCount !== 'number'
     || typeof value.model !== 'string'
@@ -627,7 +675,7 @@ export function parseConversationSyncItem(content: string | null): ConversationS
       || typeof value.updatedAt !== 'number'
       || isPinned === undefined
       || !Array.isArray(value.messages)) return null
-    const messages = value.messages.map(normalizeSyncMessage)
+    const messages = uniqueSnapshotRows(value.messages, 'syncId').map(normalizeSyncMessage)
     const messageTombstones = Array.isArray(value.messageTombstones)
       ? value.messageTombstones.map(normalizeTombstone)
       : []
@@ -644,9 +692,11 @@ export function parseConversationSyncItem(content: string | null): ConversationS
       if (!previous || previous.deletedAt < tombstone.deletedAt) tombstones.set(tombstone.syncId, tombstone)
     }
     const activeMessages = messages.filter((message): message is ConversationSyncMessage => message !== null && !tombstones.has(message.syncId))
-    if (new Set(activeMessages.map(message => message.syncId)).size !== activeMessages.length) return null
-    if (compaction && (!activeMessages.some(message => message.syncId === compaction.coveredThroughMessageSyncId)
-      || (compaction.tailStartMessageSyncId && !activeMessages.some(message => message.syncId === compaction.tailStartMessageSyncId)))) return null
+    // Only a confirmed deletion explains a missing summary anchor. An
+    // unexplained gap can indicate a truncated message list.
+    const anchors = compaction ? [compaction.coveredThroughMessageSyncId, compaction.tailStartMessageSyncId] : []
+    const missing = anchors.filter((id): id is string => Boolean(id) && !activeMessages.some(message => message.syncId === id))
+    if (missing.some(id => !tombstones.has(id))) return null
     return {
       format: CONVERSATION_SYNC_ITEM_FORMAT,
       version: CONVERSATION_SYNC_VERSION,
@@ -656,9 +706,10 @@ export function parseConversationSyncItem(content: string | null): ConversationS
       createdAt: value.createdAt,
       updatedAt: value.updatedAt,
       isPinned,
+      ...conversationArchiveFields(value),
       messages: activeMessages.sort((a, b) => a.createdAt - b.createdAt || compareSyncIds(a.syncId, b.syncId)),
       messageTombstones: [...tombstones.values()].sort((a, b) => compareSyncIds(a.syncId, b.syncId)),
-      compaction,
+      compaction: missing.length ? null : compaction,
     }
   } catch {
     return null
@@ -725,37 +776,56 @@ function compactionToSyncValue(
 export async function getLocalConversationSyncItems(): Promise<ConversationSyncItem[]> {
   const db = await import('@/db').then(module => module.getDb())
   const { getAllConversations } = await import('@/db/conversations')
-  const { getLatestConversationCompaction } = await import('@/db/conversation-compactions')
+  const { getLatestConversationCompactions } = await import('@/db/conversation-compactions')
   const { getConversationSyncTombstones } = await import('@/db/conversation-sync-state')
   const conversations = await getAllConversations()
   const tombstones = await getConversationSyncTombstones()
   const items: ConversationSyncItem[] = []
 
-  for (const conversation of conversations) {
-    const messages = await db.select<Chat[]>(
-      'select * from chats where conversationId = $1 order by createdAt, syncId',
-      [conversation.id]
+  const deletedByConversation = new Map<string, ConversationSyncTombstone[]>()
+  for (const tombstone of tombstones) {
+    if (tombstone.entityType !== 'message' || !tombstone.conversationSyncId) continue
+    const group = deletedByConversation.get(tombstone.conversationSyncId) ?? []
+    group.push(tombstone)
+    deletedByConversation.set(tombstone.conversationSyncId, group)
+  }
+
+  // Limit raw message payloads per database round trip. Preserve both the
+  // original conversation order and the per-conversation message ordering.
+  const batchSize = 16
+  for (let offset = 0; offset < conversations.length; offset += batchSize) {
+    const batch = conversations.slice(offset, offset + batchSize)
+    const ids = batch.map(conversation => conversation.id)
+    if (!ids.every(Number.isSafeInteger)) throw new Error('Invalid local conversation identity')
+    const rows = await db.select<Chat[]>(
+      `select * from chats where conversationId in (select value from json_each($1))
+       order by conversationId, createdAt, syncId`,
+      [JSON.stringify(ids)],
     )
-    const syncMessages = messages
-      .map(chatToSyncMessage)
-      .filter((message): message is ConversationSyncMessage => message !== null)
-    const compaction = await getLatestConversationCompaction(conversation.id)
-    items.push({
-      format: CONVERSATION_SYNC_ITEM_FORMAT,
-      version: CONVERSATION_SYNC_VERSION,
-      syncId: conversation.syncId,
-      syncUpdatedAt: conversation.syncUpdatedAt,
-      title: conversation.title,
-      createdAt: conversation.createdAt,
-      updatedAt: conversation.updatedAt,
-      isPinned: normalizeTagBoolean(conversation.isPinned) ?? false,
-      messages: syncMessages,
-      messageTombstones: tombstones.filter(tombstone => (
-        tombstone.entityType === 'message'
-        && tombstone.conversationSyncId === conversation.syncId
-      )),
-      compaction: compactionToSyncValue(compaction, messages),
-    })
+    const messagesByConversation = new Map<number, Chat[]>(ids.map(id => [id, []]))
+    for (const row of rows) {
+      const group = row.conversationId == null ? undefined : messagesByConversation.get(row.conversationId)
+      if (!group) throw new Error('Invalid local conversation message identity')
+      group.push(row)
+    }
+    const compactions = await getLatestConversationCompactions(ids)
+    for (const conversation of batch) {
+      const messages = messagesByConversation.get(conversation.id)!
+      items.push({
+        format: CONVERSATION_SYNC_ITEM_FORMAT,
+        version: CONVERSATION_SYNC_VERSION,
+        syncId: conversation.syncId,
+        syncUpdatedAt: conversation.syncUpdatedAt,
+        title: conversation.title,
+        createdAt: conversation.createdAt,
+        updatedAt: conversation.updatedAt,
+        isPinned: normalizeTagBoolean(conversation.isPinned) ?? false,
+        ...conversationArchiveFields(conversation),
+        messages: messages.map(chatToSyncMessage).filter((message): message is ConversationSyncMessage => message !== null),
+        messageTombstones: deletedByConversation.get(conversation.syncId) ?? [],
+        compaction: compactionToSyncValue(compactions.get(conversation.id) ?? null, messages),
+      })
+    }
   }
   return items
 }
@@ -795,7 +865,7 @@ export async function replacePlatformSwitchConversations(items: ConversationSync
       { sql: 'delete from conversations where id = $1', values: [item.id] },
     ]),
   ])
-  await persistMergedConversationItems(parsed.filter((item): item is ConversationSyncItem => item !== null), tombstones)
+  await persistMergedConversationItems(parsed.filter((item): item is ConversationSyncItem => item !== null), tombstones, true)
   await refreshConversationStoreAfterSync()
 }
 
@@ -810,7 +880,7 @@ function bytesToHex(bytes: Uint8Array) {
 }
 
 async function hashBytes(bytes: Uint8Array) {
-  return bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+  return bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes.slice())))
 }
 
 function getExtension(source: string, mimeType?: string) {
@@ -845,7 +915,7 @@ async function readImageSource(source: string): Promise<{ bytes: Uint8Array; mim
   }
 }
 
-async function ensureLocalConversationAsset(path: string, bytes: Uint8Array) {
+async function ensureLocalConversationAsset(path: string, bytes: Uint8Array, current?: () => boolean) {
   if (!resolveConversationAssetPath(path)) throw new Error('Invalid conversation asset path')
   if (!await exists(LOCAL_CONVERSATION_ASSETS_DIRECTORY, { baseDir: BaseDirectory.AppData })) {
     await mkdir(LOCAL_CONVERSATION_ASSETS_DIRECTORY, {
@@ -854,7 +924,8 @@ async function ensureLocalConversationAsset(path: string, bytes: Uint8Array) {
     })
   }
   if (!await exists(path, { baseDir: BaseDirectory.AppData })) {
-    await writeFile(path, bytes, { baseDir: BaseDirectory.AppData })
+    if (current) await replaceSyncSnapshot(await appDataDir(), path, null, bytes, current)
+    else await writeFile(path, bytes, { baseDir: BaseDirectory.AppData })
   }
 }
 
@@ -866,6 +937,9 @@ async function normalizeAndUploadImageReference(source: string, upload = true) {
     const remotePath = `${CONVERSATION_SYNC_ASSETS_DIRECTORY}/${source.split('/').pop() || ''}`
     if (upload && !await remoteFileExists(remotePath, 'data')) {
       const bytes = await readFile(localAssetPath, { baseDir: BaseDirectory.AppData })
+      if (await hashBytes(bytes) !== localAssetPath.split('/').pop()?.split('.')[0].toLowerCase()) {
+        throw new Error('Invalid conversation image content')
+      }
       await uploadRemoteBytes(
         remotePath,
         bytes,
@@ -900,26 +974,28 @@ async function normalizeAndUploadImageReference(source: string, upload = true) {
   return localPath
 }
 
-async function normalizeMessageAssets(message: ConversationSyncMessage, upload = true) {
-  const references = new Map<string, string>()
-  const normalize = async (source: string) => {
-    if (!references.has(source)) {
-      references.set(source, await normalizeAndUploadImageReference(source, upload))
-    }
-    return references.get(source) || source
+async function normalizeMessageAssets(
+  message: ConversationSyncMessage, upload = true, references = new Map<string, Promise<string>>(),
+) {
+  const normalize = (source: string) => {
+    const pending = references.get(source)
+    if (pending) return pending
+    const task = normalizeAndUploadImageReference(source, upload)
+    references.set(source, task)
+    return task
   }
 
   const image = message.image ? await normalize(message.image) : undefined
   let images = message.images
   if (images) {
-    try {
-      const parsed: unknown = JSON.parse(images)
-      if (Array.isArray(parsed) && parsed.every(value => typeof value === 'string')) {
-        images = JSON.stringify(await Promise.all(parsed.map(value => normalize(value))))
-      }
-    } catch {
-      // Do not upload opaque legacy strings that may contain a local path.
-      images = undefined
+    let parsed: unknown
+    try { parsed = JSON.parse(images) } catch { images = undefined }
+    // A network failure is not malformed legacy JSON. Propagate it before
+    // either the local references or the remote message can be replaced.
+    if (Array.isArray(parsed) && parsed.every(value => typeof value === 'string')) {
+      const normalized: string[] = []
+      for (const source of parsed) normalized.push(await normalize(source))
+      images = JSON.stringify(normalized)
     }
   }
 
@@ -927,12 +1003,14 @@ async function normalizeMessageAssets(message: ConversationSyncMessage, upload =
   if (imageAnalyses) {
     const analyses = parsePersistedImageAnalyses(imageAnalyses)
     if (analyses.length > 0) {
-      imageAnalyses = JSON.stringify(await Promise.all(analyses.map(async analysis => ({
-        ...analysis,
-        sourceUrl: typeof analysis.sourceUrl === 'string'
-          ? await normalize(analysis.sourceUrl)
-          : analysis.sourceUrl,
-      }))))
+      const normalized = []
+      for (const analysis of analyses) {
+        normalized.push({
+          ...analysis,
+          sourceUrl: typeof analysis.sourceUrl === 'string' ? await normalize(analysis.sourceUrl) : analysis.sourceUrl,
+        })
+      }
+      imageAnalyses = JSON.stringify(normalized)
     } else {
       imageAnalyses = undefined
     }
@@ -941,7 +1019,7 @@ async function normalizeMessageAssets(message: ConversationSyncMessage, upload =
   return { ...message, image, images, imageAnalyses }
 }
 
-export function getMessageImageReferences(message: ConversationSyncMessage) {
+export function getMessageImageReferences(message: Pick<ConversationSyncMessage, 'image' | 'images' | 'imageAnalyses'>) {
   const references = new Set<string>()
   if (message.image) references.add(message.image)
   if (message.images) {
@@ -962,36 +1040,57 @@ export function getMessageImageReferences(message: ConversationSyncMessage) {
   ))
 }
 
-async function downloadConversationAssets(items: ConversationSyncItem[]) {
+async function downloadConversationAssets(items: ConversationSyncItem[], current: () => boolean = () => true) {
   const startedAt = Date.now()
   const references = Array.from(new Set(
     items.flatMap(item => item.messages.flatMap(getMessageImageReferences))
   ))
   let downloaded = 0
-  for (const localPath of references) {
-    if (await exists(localPath, { baseDir: BaseDirectory.AppData })) continue
+  await mapSyncReads(references, async localPath => {
+    if (await exists(localPath, { baseDir: BaseDirectory.AppData })) return
     const fileName = localPath.split('/').pop()
     if (!fileName) throw new Error(`Invalid conversation asset path: ${localPath}`)
     const remotePath = `${CONVERSATION_SYNC_ASSETS_DIRECTORY}/${fileName}`
-    if (!await remoteFileExists(remotePath, 'data')) {
+    if (!await retrySyncRead(() => remoteFileExists(remotePath, 'data'), current)) {
       throw new Error(`Missing remote conversation asset: ${remotePath}`)
     }
-    const bytes = await downloadRemoteBytes(remotePath, 'data')
-    await ensureLocalConversationAsset(localPath, bytes)
+    const bytes = await retrySyncRead(() => downloadRemoteBytes(remotePath, 'data'), current)
+    if (await hashBytes(bytes) !== fileName.split('.')[0].toLowerCase()) throw new Error('Invalid conversation image content')
+    await ensureLocalConversationAsset(localPath, bytes, current)
     downloaded += 1
-  }
+  }, 2)
   recordSyncTiming('conversationAssetsDownload', startedAt, {
     total: references.length,
     downloaded,
   })
 }
 
-async function persistNormalizedMessageAssets(messages: ConversationSyncMessage[]) {
+export async function getConversationBusyCheck() {
+  const [{ default: chat }, { agentSessionManager }] = await Promise.all([
+    import('@/stores/chat'), import('@/lib/agent/agent-session-manager'),
+  ])
+  return () => {
+    const state = chat.getState()
+    return state.loading || state.agentState.isRunning || [...agentSessionManager.getTasks().keys()]
+      .some(id => agentSessionManager.get(`conversation:${id}`)?.isStreaming)
+  }
+}
+
+async function conversationWriteGuard(current?: () => boolean) {
+  const busy = await getConversationBusyCheck()
+  return () => {
+    if (current?.() === false) throw new Error('SYNC_SWITCH_STALE')
+    if (busy()) throw new Error('SYNC_LOCAL_BUSY')
+  }
+}
+
+async function persistNormalizedMessageAssets(messages: ConversationSyncMessage[], assertCurrent: () => void) {
   const db = await import('@/db').then(module => module.getDb())
   for (const message of messages) {
+    assertCurrent()
     await db.execute(
-      `update chats set image = $1, images = $2, imageAnalyses = $3 where syncId = $4`,
-      [message.image, message.images, message.imageAnalyses, message.syncId]
+      `update chats set image = $1, images = $2, imageAnalyses = $3 where syncId = $4 and syncUpdatedAt = $5`,
+      [message.image, message.images, message.imageAnalyses, message.syncId, message.syncUpdatedAt]
     )
   }
 }
@@ -1061,6 +1160,10 @@ function mergeConversationItems(
     if (deletedConversationIds.has(syncId)) continue
     const localItem = localById.get(syncId)
     const remoteItem = remoteById.get(syncId)
+    if (localItem && localItem === remoteItem && !localItem.messageTombstones.length) {
+      merged.push(localItem)
+      continue
+    }
     if (!localItem || !remoteItem) {
       merged.push(localItem || remoteItem as ConversationSyncItem)
       continue
@@ -1085,11 +1188,19 @@ function mergeConversationItems(
       : (localItem.compaction?.createdAt || 0) >= (remoteItem.compaction?.createdAt || 0)
         ? localItem.compaction
         : remoteItem.compaction
+    // 归档和恢复独立于最后一条消息的版本。同一时刻发生冲突时优先恢复。
+    const localArchive = localItem.archiveUpdatedAt ?? 0
+    const remoteArchive = remoteItem.archiveUpdatedAt ?? 0
+    const archive = remoteArchive > localArchive || (remoteArchive === localArchive && remoteItem.archivedAt == null)
+      ? remoteItem : localItem
+    const summaryAnchorDeleted = compaction && itemTombstones.some(tombstone =>
+      tombstone.syncId === compaction.coveredThroughMessageSyncId || tombstone.syncId === compaction.tailStartMessageSyncId)
     const mergedItem: ConversationSyncItem = {
       ...metadata,
+      ...conversationArchiveFields(archive),
       messages: mergeMessages(localItem.messages, remoteItem.messages, itemTombstones),
       messageTombstones: itemTombstones,
-      compaction,
+      compaction: summaryAnchorDeleted ? null : compaction,
     }
     // A union can contain content from both sides while inheriting the newer
     // side's metadata timestamp. Give that newly produced state its own
@@ -1110,62 +1221,104 @@ function mergeConversationItems(
   return merged
 }
 
+// A committed download can predate per-item receipts. For standalone
+// probes and uploads, require proof that the local copy was synchronized.
+function conversationDeleteConflicts(
+  items: ConversationSyncItem[], deletedIds: Set<string>, versions: Record<string, number>, requireReceipt: boolean,
+) {
+  const conflicts = new Set<string>()
+  for (const item of items) {
+    if (!deletedIds.has(item.syncId)) continue
+    const version = versions[item.syncId]
+    if ((requireReceipt || version != null) && version !== item.syncUpdatedAt) conflicts.add(item.syncId)
+  }
+  return conflicts
+}
+
+function reportDeleteConflict(conflicts: ReadonlySet<string>) {
+  const id = conflicts.values().next().value
+  if (id !== undefined) throw new Error(`SYNC_CONVERSATION_VERSION: ${getConversationItemPath(id)}`)
+}
+
+async function persistConversationDeletes(
+  tombstones: ConversationSyncTombstone[], assertCurrent: () => void, observed?: ConversationSyncItem[],
+) {
+  if (!tombstones.length) return
+  const { executeRecordTransaction } = await import('@/db')
+  const { getOptionalConversationCleanupTables } = await import('@/db/conversations')
+  const cleanup = tombstones.some(item => item.entityType === 'conversation')
+    ? await getOptionalConversationCleanupTables() : []
+  const before = new Map(observed?.map(item => [item.syncId, item] as const))
+  const statements: RecordStatement[] = []
+  for (const tombstone of tombstones) {
+    const { entityType, syncId, conversationSyncId, deletedAt } = tombstone
+    statements.push({
+      sql: `insert into conversation_sync_tombstones (entityType, syncId, conversationSyncId, deletedAt)
+            values ($1, $2, $3, $4)
+            on conflict(entityType, syncId) do update set
+              conversationSyncId = excluded.conversationSyncId,
+              deletedAt = max(conversation_sync_tombstones.deletedAt, excluded.deletedAt)`,
+      values: [entityType, syncId, conversationSyncId, deletedAt],
+    })
+    if (entityType !== 'conversation') continue
+    const item = before.get(syncId)
+    if (observed && !item) continue
+    // Commit the tombstone and cleanup together. Include message revisions
+    // because a chat write can precede the parent's version update.
+    const parent = '(select id from conversations where syncId = $1)'
+    for (const table of cleanup) {
+      statements.push({ sql: `delete from ${table.name} where ${table.column} = ${parent}`, values: [syncId] })
+    }
+    if (item) {
+      statements.push({
+        sql: `delete from chats where conversationId = ${parent}
+              and (syncId, syncUpdatedAt) in (select json_extract(value, '$[0]'), json_extract(value, '$[1]') from json_each($2))`,
+        values: [syncId, JSON.stringify(item.messages.map(message => [message.syncId, message.syncUpdatedAt]))],
+        expectedRows: item.messages.length,
+      }, {
+        sql: `delete from conversations where syncId = $1 and syncUpdatedAt = $2
+              and not exists (select 1 from chats where conversationId = conversations.id)`,
+        values: [syncId, item.syncUpdatedAt], expectedRows: 1,
+      })
+    } else {
+      statements.push({ sql: `delete from chats where conversationId = ${parent}`, values: [syncId] },
+        { sql: 'delete from conversations where syncId = $1', values: [syncId] })
+    }
+  }
+  assertCurrent()
+  await executeRecordTransaction(statements)
+}
+
 async function persistMergedConversationItems(
   items: ConversationSyncItem[],
   tombstones: ConversationSyncTombstone[],
+  replace = false,
+  assertCurrent: () => void = () => {},
+  observed?: ConversationSyncItem[],
 ) {
   const db = await import('@/db').then(module => module.getDb())
-  // tauri-plugin-sql acquires a pooled connection for each invoke. A manual
-  // BEGIN here is not guaranteed to be followed by subsequent statements on
-  // the same connection and can leave the database locked indefinitely.
-  // These writes are intentionally idempotent so an interrupted merge can be
-  // retried safely without wrapping multiple invokes in a pseudo transaction.
-  for (const tombstone of tombstones) {
-    await db.execute(
-      `insert into conversation_sync_tombstones (
-         entityType, syncId, conversationSyncId, deletedAt
-       ) values ($1, $2, $3, $4)
-       on conflict(entityType, syncId) do update set
-         conversationSyncId = excluded.conversationSyncId,
-         deletedAt = max(conversation_sync_tombstones.deletedAt, excluded.deletedAt)`,
-      [tombstone.entityType, tombstone.syncId, tombstone.conversationSyncId, tombstone.deletedAt]
-    )
-  }
-
-  const deletedConversationIds = tombstones
-    .filter(tombstone => tombstone.entityType === 'conversation')
-    .map(tombstone => tombstone.syncId)
-  const { getOptionalConversationCleanupTables } = await import('@/db/conversations')
-  const optionalMemoryTables = deletedConversationIds.length
-    ? (await getOptionalConversationCleanupTables()).filter(table => table.name !== 'conversation_compactions')
-    : []
-  for (const syncId of deletedConversationIds) {
-    const rows = await db.select<Array<{ id: number }>>(
-      'select id from conversations where syncId = $1',
-      [syncId]
-    )
-    for (const row of rows) {
-      await db.execute('delete from conversation_compactions where conversationId = $1', [row.id])
-      for (const table of optionalMemoryTables) {
-        await db.execute(`delete from ${table.name} where ${table.column} = $1`, [row.id])
-      }
-      await db.execute('delete from chats where conversationId = $1', [row.id])
-      await db.execute('delete from conversations where id = $1', [row.id])
-    }
-  }
+  await persistConversationDeletes(tombstones, assertCurrent, observed)
 
   for (const item of items) {
-    await db.execute(
+    assertCurrent()
+    // 下载旧快照时用户可能已永久删除该对话。按落库时的删除标记裁决，
+    // 后续逐条保存消息和摘要时也要确保父会话仍存在。
+    const saved = await db.execute(
         `insert into conversations (
-           syncId, syncUpdatedAt, title, createdAt, updatedAt, messageCount, isPinned
-         ) values ($1, $2, $3, $4, $5, $6, $7)
+           syncId, syncUpdatedAt, title, createdAt, updatedAt, messageCount, isPinned, archivedAt, archiveUpdatedAt
+         ) select $1, $2, $3, $4, $5, $6, $7, $8, $9
+         where not exists (
+           select 1 from conversation_sync_tombstones where entityType = 'conversation' and syncId = $1
+         )
          on conflict(syncId) do update set
-           syncUpdatedAt = excluded.syncUpdatedAt,
+           ${conversationArchiveAssignment('syncUpdatedAt', replace)},
            title = excluded.title,
            createdAt = excluded.createdAt,
            updatedAt = excluded.updatedAt,
            messageCount = excluded.messageCount,
-           isPinned = excluded.isPinned`,
+           isPinned = excluded.isPinned,
+           ${conversationArchiveAssignment('archivedAt', replace)},
+           ${conversationArchiveAssignment('archiveUpdatedAt', replace)}`,
         [
           item.syncId,
           item.syncUpdatedAt,
@@ -1174,26 +1327,37 @@ async function persistMergedConversationItems(
           item.updatedAt,
           item.messages.length,
           item.isPinned ? 1 : 0,
+          item.archivedAt ?? null,
+          item.archiveUpdatedAt ?? null,
         ]
     )
+    if (!saved.rowsAffected) continue
     const conversationRows = await db.select<Array<{ id: number }>>(
         'select id from conversations where syncId = $1',
         [item.syncId]
     )
     const conversationId = conversationRows[0]?.id
-    if (!conversationId) throw new Error(`Failed to persist conversation: ${item.syncId}`)
+    if (!conversationId) {
+      const removed = await db.select<unknown[]>(
+        "select 1 from conversation_sync_tombstones where entityType = 'conversation' and syncId = $1", [item.syncId]
+      )
+      if (removed.length) continue
+      throw new Error(`Failed to persist conversation: ${item.syncId}`)
+    }
 
     for (const message of item.messages) {
+      assertCurrent()
       await db.execute(
           `insert into chats (
              syncId, syncUpdatedAt, tagId, conversationId, content, role, type,
              image, images, imageAnalyses, attachments, inserted, createdAt,
              ragSources, ragSourceDetails, agentHistory, thinking, quoteData,
              condensedContent, condensedAt, uiBlocks, condensedFrom, originalTokenCount, originalMessageCount
-           ) values (
+           ) select
              $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
              $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24
-           )
+           where exists (select 1 from conversations where id = $4)
+             and not exists (select 1 from conversation_sync_tombstones where entityType = 'message' and syncId = $1)
            on conflict(syncId) do update set
              syncUpdatedAt = excluded.syncUpdatedAt,
              tagId = excluded.tagId,
@@ -1248,6 +1412,7 @@ async function persistMergedConversationItems(
     }
 
     for (const tombstone of item.messageTombstones) {
+      assertCurrent()
       await db.execute(
           `insert into conversation_sync_tombstones (
              entityType, syncId, conversationSyncId, deletedAt
@@ -1260,6 +1425,7 @@ async function persistMergedConversationItems(
       await db.execute('delete from chats where syncId = $1', [tombstone.syncId])
     }
 
+    assertCurrent()
     await db.execute('delete from conversation_compactions where conversationId = $1', [conversationId])
     if (item.compaction) {
       const covered = await db.select<Array<{ id: number }>>(
@@ -1279,7 +1445,8 @@ async function persistMergedConversationItems(
                sourceTokenCount, summaryTokenCount, model, promptVersion,
                retainedTurnCount, prunedToolResultCount, prunedToolTokenCount,
                revision, createdAt
-             ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+             ) select $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+               where exists (select 1 from conversations where id = $1)`,
             [
               conversationId,
               item.compaction.summary,
@@ -1301,20 +1468,33 @@ async function persistMergedConversationItems(
   }
 }
 
-async function refreshConversationStoreAfterSync() {
-  const { default: useChatStore } = await import('@/stores/chat')
+async function refreshConversationStoreAfterSync(changed?: ReadonlySet<string>) {
+  const { default: useChatStore, conversationToResume } = await import('@/stores/chat')
   const state = useChatStore.getState()
-  const current = state.currentConversationId
-    ? await import('@/db/conversations').then(module => module.getConversation(state.currentConversationId as number))
-    : null
+  const activeId = state.currentConversationId
+  const stillActive = () => {
+    const latest = useChatStore.getState()
+    return latest.currentConversationId === activeId && latest.chats === state.chats
+      && !latest.loading && !latest.agentState.isRunning
+  }
   await state.initConversations()
+  const refreshed = useChatStore.getState()
+  if (!activeId || !stillActive()) return
+  const current = refreshed.conversations.find(item => item.id === activeId)
   if (current) {
-    await state.switchConversation(current.id)
+    if (!changed) {
+      await state.switchConversation(activeId, stillActive)
+      return
+    }
+    if (!changed.has(current.syncId)) return
+    // Avoid re-activating the agent or clearing quotes and draft state.
+    const chats = await import('@/db/chats').then(module => module.getChatsByConversation(activeId))
+    if (stillActive()) useChatStore.setState({ chats })
     return
   }
-  const next = useChatStore.getState().conversations[0]
+  const next = conversationToResume(refreshed.conversations)
   if (state.currentConversationId && next) {
-    await state.switchConversation(next.id)
+    await state.switchConversation(next.id, stillActive)
   } else if (state.currentConversationId) {
     useChatStore.setState({ currentConversationId: null, chats: [] })
   }
@@ -1333,7 +1513,8 @@ function stableSerialize(value: unknown): string {
 function conversationIndexFingerprint(index: ConversationSyncIndex) {
   return stableSerialize({
     conversations: index.conversations
-      .map(entry => [entry.syncId, entry.syncUpdatedAt, entry.messageCount])
+      .map(entry => [entry.syncId, entry.syncUpdatedAt, entry.messageCount,
+        ...(entry.archiveUpdatedAt == null ? [] : [entry.archiveUpdatedAt, entry.archivedAt])])
       .sort((left, right) => String(left[0]).localeCompare(String(right[0]))),
     deleted: index.deleted
       .map(tombstone => [tombstone.entityType, tombstone.syncId, tombstone.deletedAt])
@@ -1352,6 +1533,8 @@ export async function getLocalConversationSyncFingerprint() {
       updatedAt: number
       messageCount: number
       isPinned: number | boolean
+      archivedAt: number | null
+      archiveUpdatedAt: number | null
     }>>(
       `select
          conversations.syncId,
@@ -1360,7 +1543,9 @@ export async function getLocalConversationSyncFingerprint() {
          conversations.createdAt,
          conversations.updatedAt,
          (select count(*) from chats where chats.conversationId = conversations.id) as messageCount,
-         conversations.isPinned
+         conversations.isPinned,
+         conversations.archivedAt,
+         conversations.archiveUpdatedAt
        from conversations`,
       []
     ),
@@ -1378,6 +1563,7 @@ export async function getLocalConversationSyncFingerprint() {
       updatedAt: conversation.updatedAt,
       messageCount: conversation.messageCount,
       isPinned: normalizeTagBoolean(conversation.isPinned) ?? false,
+      ...conversationArchiveFields(conversation),
       path: getConversationItemPath(conversation.syncId),
     })),
     deleted: tombstones.filter(tombstone => tombstone.entityType === 'conversation'),
@@ -1491,6 +1677,7 @@ function deduplicateLegacyItems(
       createdAt: local.createdAt,
       updatedAt: Math.max(item.updatedAt, local.updatedAt),
       isPinned: local.isPinned,
+      ...conversationArchiveFields(local),
       messages: item.messages.map((message, index) => ({
         ...message,
         syncId: local.messages[index].syncId,
@@ -1500,38 +1687,106 @@ function deduplicateLegacyItems(
   })
 }
 
+function matchesConversationIndex(item: ConversationSyncItem, entry: ConversationSyncIndexEntry) {
+  return item.syncId === entry.syncId && item.syncUpdatedAt === entry.syncUpdatedAt
+    && item.messages.length === entry.messageCount && item.archiveUpdatedAt === entry.archiveUpdatedAt
+    && item.archivedAt === entry.archivedAt
+}
+
+async function readCommittedConversation(
+  storage: ConversationRemoteStorage,
+  indexContent: string,
+  entry: ConversationSyncIndexEntry,
+) {
+  const content = await storage.readAtIndexCommit?.(entry.path, indexContent)
+  const item = parseConversationSyncItem(content ?? null)
+  if (!item || !matchesConversationIndex(item, entry)) {
+    throw new Error(`SYNC_CONVERSATION_BEHIND: ${entry.path}`)
+  }
+  return item
+}
+
 async function readRemoteConversationItems(
   storage: ConversationRemoteStorage,
   index: ConversationSyncIndex,
   localItems: ConversationSyncItem[],
   baselineVersions: Record<string, number>,
-  toLocal: (item: ConversationSyncItem) => ConversationSyncItem,
-  stableTagMapping: boolean,
-) {
+  tags: ConversationTagContext,
+  snapshot: { store: Store; indexContent: string; restarted?: boolean; current?: () => boolean; progress?: SyncReadProgress },
+): Promise<{ items: ConversationSyncItem[]; deleted: ConversationSyncTombstone[]; tags: ConversationTagContext; indexContent: string }> {
   const items: ConversationSyncItem[] = []
   const localById = new Map(localItems.map(item => [item.syncId, item]))
+  const pending = index.conversations.filter(entry => {
+    const local = localById.get(entry.syncId)
+    return !tags.stableMapping || !local || !matchesConversationIndex(local, entry)
+      || baselineVersions[entry.syncId] !== entry.syncUpdatedAt
+  })
+  const downloaded = await readIndexedSyncItems(snapshot.store, CONVERSATION_SYNC_ITEMS_DIRECTORY, pending, storage.read,
+    (entry, content) => {
+      const item = parseConversationSyncItem(content)
+      if (content !== null && !item) throw syncDataError('INVALID_SCHEMA', entry.path)
+      // Only mismatches need original bytes for the interrupted-upload check.
+      return { item, content: item?.syncUpdatedAt === entry.syncUpdatedAt ? null : content }
+    }, snapshot.current ?? (() => true), snapshot.progress)
+  let rechecked = false
   for (const entry of index.conversations) {
-    const localItem = localById.get(entry.syncId)
-    if (stableTagMapping && localItem
-      && localItem.syncUpdatedAt === entry.syncUpdatedAt
-      && localItem.messages.length === entry.messageCount
-      && baselineVersions[entry.syncId] === entry.syncUpdatedAt) {
-      items.push(localItem)
+    const fetched = downloaded.get(entry)
+    if (!fetched) {
+      items.push(localById.get(entry.syncId)!)
       continue
     }
-    const item = parseConversationSyncItem(await storage.read(entry.path))
-    if (!item
-      || item.syncId !== entry.syncId
-      || item.syncUpdatedAt !== entry.syncUpdatedAt) {
-      throw new Error(`Invalid remote conversation file: ${entry.path}`)
+    const { content } = fetched
+    let item = fetched.item
+    if (item && item.syncId !== entry.syncId) throw new Error(`SYNC_CONVERSATION_IDENTITY: ${entry.path}`)
+    if (!item || item.syncUpdatedAt !== entry.syncUpdatedAt) {
+      // Writers publish items before the index. Restart at most once if a
+      // concurrent writer committed a new index (including new tombstones).
+      if (!rechecked) {
+        rechecked = true
+        await new Promise<void>(resolve => setTimeout(resolve, 500))
+        const latestContent = await storage.read(CONVERSATION_SYNC_INDEX_PATH)
+        if (latestContent === null) throw new Error(`SYNC_CONVERSATION_MISSING: ${CONVERSATION_SYNC_INDEX_PATH}`)
+        if (latestContent !== snapshot.indexContent) {
+          if (snapshot.restarted) throw new Error(`SYNC_CONVERSATION_VERSION: ${entry.path}`)
+          const latest = parseConversationSyncIndex(latestContent)
+          if (!latest) throw syncDataError('INVALID_SCHEMA', CONVERSATION_SYNC_INDEX_PATH)
+          const refreshedTags = await prepareConversationTagContext(storage, snapshot.store, false)
+          return readRemoteConversationItems(storage, latest, localItems, baselineVersions, {
+            ...refreshedTags,
+            stableMapping: tags.stableMapping && refreshedTags.stableMapping,
+          }, { ...snapshot, indexContent: latestContent, restarted: true })
+        }
+      }
+      const confirmed = await storage.read(entry.path)
+      item = parseConversationSyncItem(confirmed)
+      if (!item) throw new Error(`SYNC_CONVERSATION_MISSING: ${entry.path}`)
+      if (item.syncId !== entry.syncId) throw new Error(`SYNC_CONVERSATION_IDENTITY: ${entry.path}`)
+      if (item.syncUpdatedAt !== entry.syncUpdatedAt) {
+        if (confirmed !== content || entry.path !== getConversationItemPath(entry.syncId)
+          || /[\\/]/.test(entry.syncId)
+          || !Number.isSafeInteger(item.syncUpdatedAt) || !Number.isSafeInteger(entry.syncUpdatedAt)
+          || item.syncUpdatedAt <= 0 || entry.syncUpdatedAt < 0) {
+          throw new Error(`SYNC_CONVERSATION_VERSION: ${entry.path}`)
+        }
+        // An interrupted upload can leave a valid newer item at its canonical
+        // path. Merge its real version, never substitute the index timestamp.
+        // A file behind the index cannot account for the committed messages.
+        if (item.syncUpdatedAt < entry.syncUpdatedAt) {
+          item = await readCommittedConversation(storage, snapshot.indexContent, entry)
+        } else if (item.messages.length + item.messageTombstones.length < entry.messageCount) {
+          throw new Error(`SYNC_CONVERSATION_VERSION: ${entry.path}`)
+        }
+      }
     }
-    items.push(toLocal(item))
+    items.push(tags.toLocal(item))
   }
-  return items
+  return { items, deleted: index.deleted, tags, indexContent: snapshot.indexContent }
 }
 
 interface ConversationTagContext {
+  localItems: ConversationSyncItem[]
   stableMapping: boolean
+  hasMissingRemoteTags: (item: ConversationSyncItem) => boolean
   toLocal: (item: ConversationSyncItem) => ConversationSyncItem
   toRemote: (item: ConversationSyncItem) => ConversationSyncItem
   persistDependencies: (items: ConversationSyncItem[]) => Promise<void>
@@ -1540,17 +1795,23 @@ interface ConversationTagContext {
 async function prepareConversationTagContext(storage: ConversationRemoteStorage, store: Store, publish: boolean, items: ConversationSyncItem[] = []): Promise<ConversationTagContext> {
   const { getTags } = await import('@/db/tags')
   const local = normalizeTagSnapshot(await getTags())
+  const localItems = items.map(createSyncTagResolver(local).conversation)
   const content = await storage.read(CONVERSATION_TAGS_PATH)
   const remote = content === null ? [] : normalizeTagSnapshot(JSON.parse(content))
   const key = await getConversationTagIdsKey(store)
   const previous = await store.get<Record<string, number>>(key) || {}
   const reconciled = remapRemoteProtectedTags(remote, local, previous, await store.get<TagSyncIdentityBaseline>(`${key}:identity`) || {})
+  // Decode existing messages using the tags from before this upload. New
+  // dependencies may reuse numbers that belonged to deleted remote tags.
+  const remoteReferences = createSyncTagResolver(reconciled.tags, reconciled.ids)
   const tags = [...new Map([
     ...reconciled.tags.map(tag => [tag.id, tag] as const), ...local.map(tag => [tag.id, tag] as const),
   ]).values()]
   const required = new Set([
-    ...Object.values(reconciled.ids), ...items.flatMap(item => item.messages.flatMap(message => message.tagId ? [message.tagId] : [])),
+    ...Object.values(reconciled.ids), ...localItems.flatMap(item => item.messages.flatMap(message => message.tagId ? [message.tagId] : [])),
   ])
+  // A remote-only message can need the fallback during a concurrent merge.
+  if (publish && items.length && remoteReferences.untagged) required.add(remoteReferences.untagged)
   const projection = projectConversationTagsForRemote(tags.filter(tag => required.has(tag.id)), remote, reconciled.ids)
   // Add missing dependencies before publishing any messages, preserving every
   // target tag and record that is outside conversation synchronization.
@@ -1563,18 +1824,21 @@ async function prepareConversationTagContext(storage: ConversationRemoteStorage,
   const remoteToLocal = publish ? projection.ids : reconciled.ids
   await acceptPlatformSwitchConversationTagIds(remoteToLocal, await store.get<SyncPlatform>('primaryBackupMethod') || 'github',
     publish ? projection.tags : remote, tags)
-  const translate = (item: ConversationSyncItem, ids: Record<string, number>) => ({
+  const toRemote = (item: ConversationSyncItem) => ({
     ...item, messages: item.messages.map(message => {
       if (message.tagId == null || message.tagId === 0) return message
-      const id = ids[String(message.tagId)]
+      const id = projection.localToRemote[String(message.tagId)]
       if (!Number.isSafeInteger(id) || id <= 0) throw new Error('SYNC_SWITCH_MISSING_REFERENCE')
       return { ...message, tagId: id }
     }),
   })
   return {
+    localItems,
     stableMapping: stableSerialize(previous) === stableSerialize(reconciled.ids),
-    toLocal: item => translate(item, remoteToLocal),
-    toRemote: item => translate(item, projection.localToRemote),
+    hasMissingRemoteTags: item => item.messages.some(message =>
+      message.tagId != null && message.tagId > 0 && reconciled.ids[String(message.tagId)] === undefined),
+    toLocal: remoteReferences.conversation,
+    toRemote,
     persistDependencies: async desired => {
       const required = new Set(desired.flatMap(item => item.messages.flatMap(message => message.tagId ? [message.tagId] : [])))
       const incoming = [...additions.values()].filter(tag => required.has(tag.id))
@@ -1590,16 +1854,17 @@ async function prepareConversationTagContext(storage: ConversationRemoteStorage,
   }
 }
 
-export async function uploadConversations() {
+export async function uploadConversations(current: () => boolean = () => true) {
   const startedAt = Date.now()
   const store = await Store.load('store.json')
   const storage = await createConversationRemoteStorage(store)
   if (!storage) return false
-  const [items, tombstones] = await Promise.all([
+  const [rawItems, tombstones] = await Promise.all([
     getLocalConversationSyncItems(),
     import('@/db/conversation-sync-state').then(module => module.getConversationSyncTombstones()),
   ])
-  const tags = await prepareConversationTagContext(storage, store, true, items)
+  const tags = await prepareConversationTagContext(storage, store, true, rawItems)
+  const items = tags.localItems
   const remoteIndexContent = await storage.read(CONVERSATION_SYNC_INDEX_PATH)
   const remoteIndex = parseConversationSyncIndex(remoteIndexContent)
   if (remoteIndexContent && !remoteIndex) return false
@@ -1609,12 +1874,19 @@ export async function uploadConversations() {
     tombstones.filter(tombstone => tombstone.entityType === 'conversation'),
     remoteIndex?.deleted || [],
   )
-  const deletedIds = new Set(conversationTombstones.map(tombstone => tombstone.syncId))
+  const deletedIds = new Set(conversationTombstones.filter(item => item.entityType === 'conversation').map(item => item.syncId))
+  const localIds = new Set(rawItems.map(item => item.syncId))
+  const incomingDeletes = conversationTombstones.filter(item => item.entityType === 'conversation' && localIds.has(item.syncId))
+  reportDeleteConflict(conversationDeleteConflicts(rawItems, deletedIds, versions, true))
   const activeItems = items.filter(item => !deletedIds.has(item.syncId))
   const publishedItems: ConversationSyncItem[] = []
-  let appliedRemoteDuringUpload = false
+  const indexOnlyUpdates = new Map<string, string>()
+  const appliedRemoteDuringUpload = new Set<string>()
+  const assetReferences = new Map<string, Promise<string>>()
+  const assertCurrent = await conversationWriteGuard(current)
 
   for (const item of activeItems) {
+    if (!current()) throw new Error('SYNC_SWITCH_STALE')
     const itemStartedAt = Date.now()
     const remoteEntry = remoteEntries.get(item.syncId)
     // A previous attempt may have published the item but not its index entry.
@@ -1631,9 +1903,15 @@ export async function uploadConversations() {
       && (!parsedRemoteItem || parsedRemoteItem.syncId !== item.syncId)) return false
     const remoteMatchesLocal = parsedRemoteItem !== null
       && stableSerialize(parsedRemoteItem) === stableSerialize(item)
-    if (remoteEntry?.syncUpdatedAt === item.syncUpdatedAt
+    // A download may already have recovered a newer item. Publish the missing
+    // index update during normal upload without rewriting the same file.
+    // Equality after fallback can hide a dangling reference in the original file.
+    if (remoteEntry && remoteMatchesLocal && rawRemoteItem && !tags.hasMissingRemoteTags(rawRemoteItem)
       && versions[item.syncId] === item.syncUpdatedAt
-      && remoteMatchesLocal) {
+      && remoteEntry.syncUpdatedAt <= item.syncUpdatedAt && remoteItemPath === getConversationItemPath(item.syncId)) {
+      if (remoteEntry.syncUpdatedAt < item.syncUpdatedAt && expectedRemoteItemContent !== null) {
+        indexOnlyUpdates.set(remoteItemPath, expectedRemoteItemContent)
+      }
       publishedItems.push(item)
       recordSyncTiming('conversationItemUpload', itemStartedAt, {
         messages: item.messages.length,
@@ -1641,13 +1919,17 @@ export async function uploadConversations() {
       })
       continue
     }
+    if (remoteEntry && parsedRemoteItem && parsedRemoteItem.syncUpdatedAt < remoteEntry.syncUpdatedAt
+      && item.syncUpdatedAt < remoteEntry.syncUpdatedAt) {
+      throw new Error(`SYNC_CONVERSATION_BEHIND: ${remoteItemPath}`)
+    }
     let itemToPublish = item
     if (parsedRemoteItem && (
       versions[item.syncId] !== parsedRemoteItem.syncUpdatedAt
       || !remoteMatchesLocal
     )) {
       const remoteItem = parsedRemoteItem
-      await downloadConversationAssets([remoteItem])
+      await downloadConversationAssets([remoteItem], current)
       const mergedTombstones = mergeTombstones(
         tombstones,
         remoteItem.messageTombstones,
@@ -1665,15 +1947,26 @@ export async function uploadConversations() {
           ...mergedTombstones.map(tombstone => tombstone.deletedAt),
         ))
       ))
+      if (!current()) throw new Error('SYNC_SWITCH_STALE')
       await tags.persistDependencies([itemToPublish])
-      await persistMergedConversationItems([itemToPublish], mergedTombstones)
-      appliedRemoteDuringUpload = true
+      // The item carries its message tombstones. Conversation removals
+      // are committed separately once we have rechecked the remote index.
+      await persistMergedConversationItems([itemToPublish], [], false, assertCurrent)
+      appliedRemoteDuringUpload.add(item.syncId)
     }
-    const normalizedMessages = await Promise.all(
-      itemToPublish.messages.map(message => normalizeMessageAssets(message))
-    )
+    const normalizedMessages: ConversationSyncMessage[] = []
+    for (const message of itemToPublish.messages) {
+      if (!current()) throw new Error('SYNC_SWITCH_STALE')
+      normalizedMessages.push(await normalizeMessageAssets(message, true, assetReferences))
+    }
     const normalizedItem = { ...itemToPublish, messages: normalizedMessages }
-    await persistNormalizedMessageAssets(normalizedMessages)
+    if (!current()) throw new Error('SYNC_SWITCH_STALE')
+    const changedAssets = normalizedMessages.filter((message, index) => {
+      const before = itemToPublish.messages[index]
+      return before.image !== message.image || before.images !== message.images || before.imageAnalyses !== message.imageAnalyses
+    })
+    if (changedAssets.length) await persistNormalizedMessageAssets(changedAssets, assertCurrent)
+    assertCurrent()
     if (!await storage.write(
       getConversationItemPath(item.syncId),
       JSON.stringify(tags.toRemote(normalizedItem)),
@@ -1696,24 +1989,20 @@ export async function uploadConversations() {
       ...(remoteIndex?.conversations || [])
         .filter(entry => !deletedIds.has(entry.syncId))
         .map(entry => [entry.syncId, entry] as const),
-      ...publishedItems.map(item => [item.syncId, {
-      syncId: item.syncId,
-      syncUpdatedAt: item.syncUpdatedAt,
-      title: item.title,
-      createdAt: item.createdAt,
-      updatedAt: item.updatedAt,
-      messageCount: item.messages.length,
-      isPinned: item.isPinned,
-      path: getConversationItemPath(item.syncId),
-      }] as const),
+      ...publishedItems.map(item => [item.syncId, conversationSyncIndexEntry(item)] as const),
     ]).values()),
     deleted: conversationTombstones,
   }
   // The index is the commit point. Refuse to publish over an index that changed
   // since it was read, then remove tombstoned items only after readers can see
   // the tombstones and no longer depend on those files.
-  const serializedIndex = JSON.stringify(index)
-  if (!await storage.write(
+  for (const [path, expected] of indexOnlyUpdates) {
+    if (await storage.read(path) !== expected) throw new Error(`SYNC_CONVERSATION_VERSION: ${path}`)
+  }
+  assertCurrent()
+  const sameIndex = remoteIndex && stableSerialize({ ...remoteIndex, updatedAt: index.updatedAt }) === stableSerialize(index)
+  const serializedIndex = sameIndex && remoteIndexContent ? remoteIndexContent : JSON.stringify(index)
+  if (!sameIndex && !await storage.write(
     CONVERSATION_SYNC_INDEX_PATH,
     serializedIndex,
     remoteIndexContent,
@@ -1721,6 +2010,12 @@ export async function uploadConversations() {
     return false
   }
   if (await storage.read(CONVERSATION_SYNC_INDEX_PATH) !== serializedIndex) return false
+  // A concurrent deletion can arrive during an upload without a subsequent
+  // download. Apply it before dropping the previous per-conversation receipt.
+  if (incomingDeletes.length) {
+    await persistConversationDeletes(incomingDeletes, assertCurrent, rawItems)
+    for (const item of incomingDeletes) appliedRemoteDuringUpload.add(item.syncId)
+  }
   for (const syncId of deletedIds) {
     if (!await storage.remove(getConversationItemPath(syncId))) {
       console.warn(`Failed to clean up tombstoned conversation item: ${syncId}`)
@@ -1730,7 +2025,7 @@ export async function uploadConversations() {
     publishedItems.map(item => [item.syncId, item.syncUpdatedAt])
   ))
   await store.save()
-  if (appliedRemoteDuringUpload) await refreshConversationStoreAfterSync()
+  if (appliedRemoteDuringUpload.size) await refreshConversationStoreAfterSync(appliedRemoteDuringUpload)
   recordSyncTiming('conversationsUpload', startedAt, {
     total: activeItems.length,
     published: publishedItems.length,
@@ -1739,26 +2034,42 @@ export async function uploadConversations() {
   return true
 }
 
-export async function downloadConversations() {
+export async function downloadConversations(options: {
+  publishMerged?: boolean
+  current?: () => boolean
+  progress?: SyncReadProgress
+  indexContent?: string
+} = {}) {
   const startedAt = Date.now()
   const store = await Store.load('store.json')
   const storage = await createConversationRemoteStorage(store)
   if (!storage) return false
   try {
-    const tags = await prepareConversationTagContext(storage, store, false)
-    const [localItems, localTombstones] = await Promise.all([
+    const [rawItems, localTombstones] = await Promise.all([
       getLocalConversationSyncItems(),
       import('@/db/conversation-sync-state').then(module => module.getConversationSyncTombstones()),
     ])
-    const indexContent = await storage.read(CONVERSATION_SYNC_INDEX_PATH)
+    let tags = await prepareConversationTagContext(storage, store, false, rawItems)
+    const { localItems } = tags
+    const indexContent = options.indexContent ?? await storage.read(CONVERSATION_SYNC_INDEX_PATH)
     const index = parseConversationSyncIndex(indexContent)
     const versions = await getConversationSyncVersions(store)
     let remoteItems: ConversationSyncItem[]
     let remoteTombstones: ConversationSyncTombstone[]
     let migratedLegacy = false
-    if (index) {
-      remoteItems = await readRemoteConversationItems(storage, index, localItems, versions, tags.toLocal, tags.stableMapping)
-      remoteTombstones = index.deleted
+    let conflicts = new Set<string>()
+    let observedIndex = indexContent
+    if (index && indexContent) {
+      const snapshot = await readRemoteConversationItems(storage, index, localItems, versions, tags, { store, indexContent, current: options.current, progress: options.progress })
+      if (snapshot.deleted.length) {
+        const deleted = new Set(snapshot.deleted.filter(item => item.entityType === 'conversation').map(item => item.syncId))
+        conflicts = conversationDeleteConflicts(rawItems, deleted, versions, options.indexContent !== undefined)
+      }
+      tags = snapshot.tags
+      observedIndex = snapshot.indexContent
+      // Keep edits on the device and continue applying independent chats.
+      remoteItems = snapshot.items.filter(item => !conflicts.has(item.syncId))
+      remoteTombstones = snapshot.deleted.filter(item => !conflicts.has(item.syncId))
     } else {
       if (indexContent) throw new Error('Invalid remote conversation index')
       const legacyContent = await storage.read(LEGACY_CHATS_SYNC_PATH)
@@ -1768,9 +2079,9 @@ export async function downloadConversations() {
       migratedLegacy = true
     }
 
-    await downloadConversationAssets(remoteItems)
+    await downloadConversationAssets(remoteItems, options.current)
     const tombstones = mergeTombstones(localTombstones, remoteTombstones)
-    const remoteVersions = new Map(remoteItems.map(item => [item.syncId, item.syncUpdatedAt]))
+    const remoteById = new Map(remoteItems.map(item => [item.syncId, item]))
     const remoteTombstoneKeys = new Set([
       ...remoteTombstones,
       ...remoteItems.flatMap(item => item.messageTombstones),
@@ -1779,13 +2090,41 @@ export async function downloadConversations() {
     )))
     const localNeedsUpload = localItems.some(item => (
       versions[item.syncId] !== item.syncUpdatedAt
-      && remoteVersions.get(item.syncId) !== item.syncUpdatedAt
+      && remoteById.get(item.syncId)?.syncUpdatedAt !== item.syncUpdatedAt
     )) || localTombstones.some(tombstone => !remoteTombstoneKeys.has(
       `${tombstone.entityType}:${tombstone.syncId}:${tombstone.deletedAt}`
     ))
     const merged = mergeConversationItems(localItems, remoteItems, tombstones, versions)
-    const hasRemoteConversationData = remoteItems.length > 0 || remoteTombstones.length > 0
-    if (hasRemoteConversationData) {
+    // 旧端可能仅更新了消息，上传合并后的归档标记以便其他设备也能恢复。
+    const needsArchiveUpload = merged.some(item => {
+      const remote = remoteById.get(item.syncId)
+      return remote && item.archiveUpdatedAt != null
+        && (item.archiveUpdatedAt !== remote.archiveUpdatedAt || item.archivedAt !== remote.archivedAt)
+    })
+    const localById = new Map(localItems.map(item => [item.syncId, item]))
+    const changedItems = merged.filter(item => {
+      const previous = localById.get(item.syncId)
+      return !previous || (previous !== item && stableSerialize(previous) !== stableSerialize(item))
+    })
+    const storedDeletes = new Set(localTombstones.map(item => stableSerialize(item)))
+    const changedDeletes = tombstones.filter(item => !storedDeletes.has(stableSerialize(item))
+      || (item.entityType === 'conversation' && localById.has(item.syncId)))
+    const changedIds = new Set([...changedItems.map(item => item.syncId),
+      ...changedDeletes.filter(item => item.entityType === 'conversation').map(item => item.syncId)])
+    const hasChanges = changedItems.length > 0 || changedDeletes.length > 0
+    const nextVersions = Object.fromEntries(remoteItems.map(item => [item.syncId, item.syncUpdatedAt]))
+    for (const id of conflicts) {
+      if (versions[id] != null) nextVersions[id] = versions[id]
+    }
+    const versionsChanged = stableSerialize(nextVersions) !== stableSerialize(versions)
+    if (hasChanges || versionsChanged) {
+      // Attachments may take longer than the index and message reads combined.
+      // Verify the exact index (including any restart) before touching SQLite.
+      if (await storage.read(CONVERSATION_SYNC_INDEX_PATH) !== observedIndex) throw new Error('SYNC_INDEX_CHANGED')
+    }
+    if (hasChanges) {
+      const assertCurrent = await conversationWriteGuard(options.current)
+      assertCurrent()
       const observedTimestamp = Math.max(
         0,
         ...merged.map(item => item.syncUpdatedAt),
@@ -1795,15 +2134,21 @@ export async function downloadConversations() {
       await import('@/db/conversation-sync-state').then(module => (
         module.observeConversationSyncTimestamp(observedTimestamp)
       ))
+      if (options.current?.() === false) throw new Error('SYNC_SWITCH_STALE')
       await tags.persistDependencies(merged)
-      await persistMergedConversationItems(merged, tombstones)
+      if (options.current?.() === false) throw new Error('SYNC_SWITCH_STALE')
+      await persistMergedConversationItems(changedItems, changedDeletes, false, assertCurrent, rawItems)
     }
-    await setConversationSyncVersions(store, Object.fromEntries(
-      remoteItems.map(item => [item.syncId, item.syncUpdatedAt])
-    ))
-    await store.save()
-    if (hasRemoteConversationData) await refreshConversationStoreAfterSync()
-    if ((migratedLegacy || localNeedsUpload) && !await uploadConversations()) {
+    if (options.current?.() === false) throw new Error('SYNC_SWITCH_STALE')
+    if (versionsChanged) {
+      await setConversationSyncVersions(store, nextVersions)
+      await store.save()
+    }
+    if (changedIds.size) await refreshConversationStoreAfterSync(changedIds)
+    if (options.current?.() === false) throw new Error('SYNC_SWITCH_STALE')
+    // The domain receipt must not advance past an unresolved deletion.
+    reportDeleteConflict(conflicts)
+    if (options.publishMerged !== false && (migratedLegacy || localNeedsUpload || needsArchiveUpload) && !await uploadConversations(options.current)) {
       throw new Error('Failed to upload merged conversation data')
     }
     recordSyncTiming('conversationsDownload', startedAt, {

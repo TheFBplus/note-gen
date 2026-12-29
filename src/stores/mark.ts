@@ -1,6 +1,16 @@
 import type { RemoteWriteCondition } from '@/lib/sync/write-condition'
-import { getAllMarks, getMarkPreviews, getMarks, getTrashMarkPreviews, Mark, updateMark } from '@/db/marks'
-import { replaceRecordSnapshot, validateRecordSnapshot } from '@/db/record-snapshot'
+import {
+  getAllMarks,
+  getMarkPreviews,
+  getMarks,
+  getTrashMarkPreviews,
+  type Mark,
+  type MarkUpdateOptions,
+  type MarkUpdateSnapshot,
+  updateMark,
+  updateMarkIfCurrent as writeMarkIfCurrent,
+} from '@/db/marks'
+import { normalizeRemoteRecordSnapshot, replaceRecordSnapshot } from '@/db/record-snapshot'
 import { isMobileDevice } from '@/lib/check'
 import { normalizeTagRules, preserveLegacyRecordTags, reconcileTagRules, recordTagIds, type TagRules } from '@/lib/record-tags'
 import type { Tag } from '@/db/tags'
@@ -8,14 +18,14 @@ import { uploadFile as uploadGithubFile, getFiles as githubGetFiles, decodeBase6
 import { uploadFile as uploadGiteeFile, getFiles as giteeGetFiles } from '@/lib/sync/gitee';
 import { uploadFile as uploadGitlabFile, getFiles as gitlabGetFiles, getFileContent as gitlabGetFileContent } from '@/lib/sync/gitlab';
 import { uploadFile as uploadGiteaFile, getFiles as giteaGetFiles, getFileContent as giteaGetFileContent } from '@/lib/sync/gitea';
-import { s3Upload, s3Delete, s3HeadObject, s3Download } from '@/lib/sync/s3'
-import { webdavUpload, webdavDelete, webdavHeadObject, webdavDownload } from '@/lib/sync/webdav'
+import { s3Upload, s3Download } from '@/lib/sync/s3'
+import { webdavUpload, webdavDownload } from '@/lib/sync/webdav'
 import { cloudFolderDownload, cloudFolderUpload } from '@/lib/sync/cloud-folder'
 import { CloudFolderConfig, WebDAVConfig } from '@/types/sync'
 import { getDataSyncRepoName } from '@/lib/sync/repo-utils';
 import { getRemoteFileContent, isMissingRemoteFileError, parseSyncJson, syncDataError } from '@/lib/sync/remote-file';
 import { Store } from '@tauri-apps/plugin-store';
-import { create } from 'zustand'
+import { create, type StoreApi } from 'zustand'
 import { S3Config } from '@/types/sync'
 import { normalizeRecordFilters } from '@/app/core/main/mark/mark-filters'
 import { setAutoDataSyncApplyingRemote } from '@/lib/sync/auto-data-sync-queue'
@@ -63,6 +73,31 @@ async function persistRecordFilters(recordFilters: RecordFilters) {
 let recordFiltersInitialization: Promise<void> | undefined
 let recordListRequest = 0
 
+// Refresh the mounted mobile query only. A hidden tab reads its first
+// relevant page when it next becomes active.
+let mobileReader: (() => Promise<void>) | undefined
+export function registerMobileRecordReader(read: () => Promise<void>) {
+  mobileReader = read
+  return () => { if (mobileReader === read) mobileReader = undefined }
+}
+
+// A refresh returns fresh SQLite objects even when the preview is unchanged.
+// Keep row identity across refreshes, including insertions and deletions.
+export function mergeMarkPreviews(current: Mark[], previews: Mark[]) {
+  const previous = new Map(current.map(mark => [mark.id, mark]))
+  return previews.map(mark => {
+    const old = previous.get(mark.id)
+    const content = mark.content || ''
+    if (old && old.type === mark.type && old.content === content && old.desc === mark.desc
+      && old.url === mark.url && old.deleted === mark.deleted && old.createdAt === mark.createdAt
+      && old.sourceId === mark.sourceId && old.tagId === mark.tagId && old.tagUpdatedAt === mark.tagUpdatedAt
+      && old.tagIds?.length === mark.tagIds?.length && old.tagIds?.every((id, index) => id === mark.tagIds?.[index])) {
+      return old
+    }
+    return { ...mark, content }
+  })
+}
+
 async function fetchVisibleMarks(trashState: boolean) {
   if (trashState) {
     const res = await getAllMarks()
@@ -90,7 +125,8 @@ interface MarkState {
   setTrashState: (flag: boolean, options?: { deferFetch?: boolean }) => Promise<void>
 
   marks: Mark[]
-  updateMark: (mark: Mark) => Promise<void>
+  updateMark: (mark: Mark, options?: { optimistic?: boolean }) => Promise<void>
+  updateMarkIfCurrent: (mark: Mark, expected: MarkUpdateSnapshot, options?: MarkUpdateOptions) => Promise<boolean>
   setMarks: (marks: Mark[]) => void
   fetchMarks: () => Promise<void>
   fetchAllTrashMarks: () => Promise<void>
@@ -114,7 +150,8 @@ interface MarkState {
   isMultiSelectMode: boolean
   setMultiSelectMode: (mode: boolean) => void
   visibleMarkIds: number[]
-  setVisibleMarkIds: (ids: number[]) => void
+  visibleFilters?: RecordFilters
+  setVisibleMarkIds: (ids: number[], filters?: RecordFilters) => void
   pendingScrollMarkId: number | null
   setPendingScrollMarkId: (id: number | null) => void
   highlightedMarkId: number | null
@@ -144,6 +181,21 @@ interface MarkState {
   downloadMarks: (options?: RecordDataDownloadOptions) => Promise<Mark[]>
 }
 
+function publishMarkUpdate(set: StoreApi<MarkState>['setState'], mark: Mark) {
+  function mergeMark(item: Mark) {
+    if (item.id !== mark.id) return item
+    return {
+      ...item,
+      ...mark,
+      tagIds: recordTagIds({ tagId: mark.tagId, tagIds: recordTagIds(item).filter(id => id !== item.tagId) }),
+      tagUpdatedAt: item.tagUpdatedAt,
+    }
+  }
+
+  set(state => ({ marks: state.marks.map(mergeMark), allMarks: state.allMarks.map(mergeMark) }))
+  void useArticleStore.getState().updateRecordTab(mark)
+}
+
 const useMarkStore = create<MarkState>((set, get) => ({
   trashState: false,
   setTrashState: async (flag, options) => {
@@ -152,40 +204,23 @@ const useMarkStore = create<MarkState>((set, get) => ({
     if (options?.deferFetch) {
       return
     }
+    if (isMobileDevice()) return
     const marks = await fetchVisibleMarks(flag)
     set({ marks })
   },
 
   marks: [],
-  updateMark: async (mark) => {
-    set((state) => {
-      return {
-        marks: state.marks.map(item => {
-          if (item.id === mark.id) {
-            return {
-              ...item,
-              ...mark,
-              tagIds: recordTagIds({ tagId: mark.tagId, tagIds: recordTagIds(item).filter(id => id !== item.tagId) }),
-              tagUpdatedAt: item.tagUpdatedAt,
-            }
-          }
-          return item
-        }),
-        allMarks: state.allMarks.map(item => {
-          if (item.id === mark.id) {
-            return {
-              ...item,
-              ...mark,
-              tagIds: recordTagIds({ tagId: mark.tagId, tagIds: recordTagIds(item).filter(id => id !== item.tagId) }),
-              tagUpdatedAt: item.tagUpdatedAt,
-            }
-          }
-          return item
-        }),
-      }
-    })
-    void useArticleStore.getState().updateRecordTab(mark)
-    await updateMark(mark)
+  updateMark: async (mark, { optimistic = true } = {}) => {
+    if (!optimistic) await updateMark(mark)
+    publishMarkUpdate(set, mark)
+    if (optimistic) await updateMark(mark)
+    void mobileReader?.().catch(error => console.error('Record preview refresh failed:', error))
+  },
+  updateMarkIfCurrent: async (mark, expected, options) => {
+    if (!await writeMarkIfCurrent(mark, expected, options)) return false
+    publishMarkUpdate(set, mark)
+    void mobileReader?.().catch(error => console.error('Record preview refresh failed:', error))
+    return true
   },
   setMarks: (marks) => {
     set({ marks })
@@ -197,31 +232,36 @@ const useMarkStore = create<MarkState>((set, get) => ({
       return
     }
     const request = ++recordListRequest
-    const decodeRes = await fetchVisibleMarks(false)
+    const decodeRes = await fetchVisibleMarks(get().trashState)
     if (request === recordListRequest) set({ marks: decodeRes })
   },
   fetchAllTrashMarks: async () => {
+    if (isMobileDevice()) return mobileReader?.()
     const request = ++recordListRequest
     const decodeRes = await fetchVisibleMarks(true)
     if (request === recordListRequest) set({ marks: decodeRes })
   },
   fetchMarkPreviews: async (allTags = false) => {
+    if (isMobileDevice()) return mobileReader?.()
     const request = ++recordListRequest
-    const store = await Store.load('store.json')
-    const currentTagId = await store.get<number>('currentTagId')
-    if (!currentTagId) {
-      if (request === recordListRequest) set({ marks: [] })
-      return
+    let tagId: number | undefined
+    const { tagRules, tagId: filter } = get().recordFilters
+    if (!allTags && !tagRules.include.length && !tagRules.exclude.length && filter === 'all') {
+      const store = await Store.load('store.json')
+      tagId = await store.get<number>('currentTagId')
+      if (!tagId) {
+        if (request === recordListRequest) set({ marks: [] })
+        return
+      }
     }
-
-    const rules = get().recordFilters.tagRules
-    const previews = await getMarkPreviews(allTags || rules.include.length || rules.exclude.length || get().recordFilters.tagId !== 'all' ? undefined : currentTagId)
-    if (request === recordListRequest) set({ marks: previews.map((item) => ({ ...item, content: item.content || '' })) })
+    const previews = await getMarkPreviews(tagId)
+    if (request === recordListRequest) set({ marks: mergeMarkPreviews(get().marks, previews) })
   },
   fetchTrashMarkPreviews: async () => {
+    if (isMobileDevice()) return mobileReader?.()
     const request = ++recordListRequest
     const previews = await getTrashMarkPreviews()
-    if (request === recordListRequest) set({ marks: previews.map((item) => ({ ...item, content: item.content || '' })) })
+    if (request === recordListRequest) set({ marks: mergeMarkPreviews(get().marks, previews) })
   },
 
   allMarks: [],
@@ -287,9 +327,7 @@ const useMarkStore = create<MarkState>((set, get) => ({
     set({ selectedMarkIds: new Set<number>(), isMultiSelectMode: false })
   },
   selectAll: () => {
-    const { marks, visibleMarkIds } = get()
-    const ids = visibleMarkIds.length > 0 ? visibleMarkIds : marks.map(mark => mark.id)
-    const allIds = new Set(ids)
+    const allIds = new Set(get().visibleMarkIds)
     set({ selectedMarkIds: allIds, isMultiSelectMode: true })
   },
   isMultiSelectMode: false,
@@ -300,8 +338,8 @@ const useMarkStore = create<MarkState>((set, get) => ({
     }
   },
   visibleMarkIds: [],
-  setVisibleMarkIds: (ids) => {
-    set({ visibleMarkIds: ids })
+  setVisibleMarkIds: (ids, filters) => {
+    set({ visibleMarkIds: ids, visibleFilters: filters })
   },
   pendingScrollMarkId: null,
   setPendingScrollMarkId: (id) => {
@@ -432,139 +470,132 @@ const useMarkStore = create<MarkState>((set, get) => ({
   },
   uploadMarks: async (condition, marksOverride) => {
     set({ syncState: true })
-    const path = '.data'
-    const filename = 'marks.json'
-    const marks = marksOverride ?? await getAllMarks()
-    const store = await Store.load('store.json');
-    const primaryBackupMethod = await store.get<string>('primaryBackupMethod') || 'github';
-    let result = false
-    let files: any;
-    let res;
-    const fullPath = `${path}/${filename}`;
     try {
-    switch (primaryBackupMethod) {
-      case 'github':
-        const githubRepoName = await getDataSyncRepoName('github')
-        files = await githubGetFiles({ path: fullPath, repo: githubRepoName })
-        res = await uploadGithubFile({
-          file: JSON.stringify(marks),
-          repo: githubRepoName,
-          path: fullPath,
-          sha: files?.sha,
-        })
-        break;
-      case 'gitee':
-        const giteeRepoName = await getDataSyncRepoName('gitee')
-        try {
+      const path = '.data'
+      const filename = 'marks.json'
+      const marks = marksOverride ?? await getAllMarks()
+      const store = await Store.load('store.json');
+      const primaryBackupMethod = await store.get<string>('primaryBackupMethod') || 'github';
+      const content = JSON.stringify(marks)
+      const identical = (file: unknown) => !!file && typeof file === 'object' && 'content' in file
+        && typeof file.content === 'string' && decodeBase64ToString(file.content) === content
+      let files;
+      let res;
+      const fullPath = `${path}/${filename}`;
+      switch (primaryBackupMethod) {
+        case 'github':
+          const githubRepoName = await getDataSyncRepoName('github')
+          files = await githubGetFiles({ path: fullPath, repo: githubRepoName })
+          if (identical(files)) return true
+          res = await uploadGithubFile({
+            guarded: true,
+            file: content,
+            repo: githubRepoName,
+            path: fullPath,
+            sha: Array.isArray(files) ? undefined : files?.sha,
+          })
+          break;
+        case 'gitee':
+          const giteeRepoName = await getDataSyncRepoName('gitee')
           files = await giteeGetFiles({ path: fullPath, repo: giteeRepoName })
-          const sha = files?.sha
+          if (identical(files)) return true
           res = await uploadGiteeFile({
-            file: JSON.stringify(marks),
+            file: content,
             repo: giteeRepoName,
             path: fullPath,
-            sha: sha,
+            sha: Array.isArray(files) ? undefined : files?.sha,
+            guarded: true,
           })
-        } catch (err) {
-          console.error('[mark store] Gitee upload error:', err)
-        }
-        if (res) {
-          result = true
-        }
-        break;
-      case 'gitlab': {
-        const gitlabRepoName = await getDataSyncRepoName('gitlab')
-        try {
-          files = await gitlabGetFiles({ path, repo: gitlabRepoName })
-        } catch (e) {
-          console.error('[mark store] GitLab getFiles error:', e)
-        }
-
-        // 如果目录不存在（files 为 null），先创建目录标记文件
-        if (!files) {
+          break
+        case 'gitlab': {
+          const gitlabRepoName = await getDataSyncRepoName('gitlab')
           try {
-            await uploadGitlabFile({
-              file: '',
+            files = await gitlabGetFiles({ path, repo: gitlabRepoName })
+          } catch (e) {
+            if (marksOverride) throw e
+            console.error('[mark store] GitLab getFiles error:', e)
+          }
+
+          // 如果目录不存在（files 为 null），先创建目录标记文件
+          if (!files) {
+            try {
+              await uploadGitlabFile({
+                file: '',
+                repo: gitlabRepoName,
+                path,
+                filename: '.gitkeep',
+                sha: '',
+              })
+            } catch {
+              // Ignore .gitkeep creation failures; the main upload path reports errors below.
+            }
+            // 重新获取文件列表
+            files = await gitlabGetFiles({ path, repo: gitlabRepoName })
+          }
+
+          const markFile = Array.isArray(files)
+            ? files.find(file => file.name === filename)
+            : (files?.name === filename ? files : undefined)
+          try {
+            res = await uploadGitlabFile({
+              file: content,
               repo: gitlabRepoName,
               path,
-              filename: '.gitkeep',
-              sha: '',
+              filename,
+              sha: markFile?.sha || '',
             })
-          } catch {
-            // Ignore .gitkeep creation failures; the main upload path reports errors below.
+          } catch (e) {
+            if (marksOverride) throw e
+            console.error('[mark store] GitLab uploadFile error:', e)
           }
-          // 重新获取文件列表
-          files = await gitlabGetFiles({ path, repo: gitlabRepoName })
+          break;
         }
-
-        const markFile = Array.isArray(files)
-          ? files.find(file => file.name === filename)
-          : (files?.name === filename ? files : undefined)
-        try {
-          res = await uploadGitlabFile({
-            file: JSON.stringify(marks),
-            repo: gitlabRepoName,
+        case 'gitea':
+          const giteaRepoName = await getDataSyncRepoName('gitea')
+          files = await giteaGetFiles({ path, repo: giteaRepoName })
+          const giteaMarkFile = Array.isArray(files)
+            ? files.find(file => file.name === filename)
+            : (files?.name === filename ? files : undefined)
+          if (identical(giteaMarkFile)) return true
+          res = await uploadGiteaFile({
+            guarded: true,
+            file: content,
+            repo: giteaRepoName,
             path,
             filename,
-            sha: markFile?.sha || '',
+            sha: giteaMarkFile?.sha || '',
           })
-        } catch (e) {
-          console.error('[mark store] GitLab uploadFile error:', e)
-        }
-        break;
-      }
-      case 'gitea':
-        const giteaRepoName = await getDataSyncRepoName('gitea')
-        files = await giteaGetFiles({ path, repo: giteaRepoName })
-        const giteaMarkFile = Array.isArray(files)
-          ? files.find(file => file.name === filename)
-          : (files?.name === filename ? files : undefined)
-        res = await uploadGiteaFile({
-          file: JSON.stringify(marks),
-          repo: giteaRepoName,
-          path,
-          filename,
-          sha: giteaMarkFile?.sha || '',
-        })
-        break;
-      case 's3': {
-        const s3Config = await store.get<S3Config>('s3SyncConfig')
-        if (s3Config) {
-          const s3Key = `${path}/${filename}`
-          const existingFile = await s3HeadObject(s3Config, s3Key)
-          if (existingFile) {
-            await s3Delete(s3Config, s3Key)
+          break;
+        case 's3': {
+          const s3Config = await store.get<S3Config>('s3SyncConfig')
+          if (s3Config) {
+            const s3Key = `${path}/${filename}`
+            res = await s3Upload(s3Config, s3Key, content)
           }
-          res = await s3Upload(s3Config, s3Key, JSON.stringify(marks))
+          break;
         }
-        break;
-      }
-      case 'webdav': {
-        const webdavConfig = await store.get<WebDAVConfig>('webdavSyncConfig')
-        if (webdavConfig) {
-          const webdavKey = `${path}/${filename}`
-          const existingFile = await webdavHeadObject(webdavConfig, webdavKey)
-          if (existingFile) {
-            await webdavDelete(webdavConfig, webdavKey)
+        case 'webdav': {
+          const webdavConfig = await store.get<WebDAVConfig>('webdavSyncConfig')
+          if (webdavConfig) {
+            const webdavKey = `${path}/${filename}`
+            res = await webdavUpload(webdavConfig, webdavKey, content)
           }
-          res = await webdavUpload(webdavConfig, webdavKey, JSON.stringify(marks))
+          break;
         }
-        break;
+        case 'cloudFolder': {
+          const config = await store.get<CloudFolderConfig>('cloudFolderSyncConfig')
+          if (config?.path) res = await cloudFolderUpload(config, fullPath, content, condition)
+          break
+        }
       }
-      case 'cloudFolder': {
-        const config = await store.get<CloudFolderConfig>('cloudFolderSyncConfig')
-        if (config?.path) res = await cloudFolderUpload(config, fullPath, JSON.stringify(marks), condition)
-        break
-      }
-    }
+      return Boolean(res)
     } catch (error) {
-      if (error instanceof Error && /SYNC_(?:SWITCH|ONEDRIVE)_/.test(error.message)) { set({ syncState: false }); throw error }
+      if (marksOverride || (error instanceof Error && /SYNC_(?:SWITCH|ONEDRIVE)_/.test(error.message))) throw error
       console.error('[mark store] uploadMarks error:', error)
+      return false
+    } finally {
+      set({ syncState: false })
     }
-    if (res) {
-      result = true
-    }
-    set({ syncState: false })
-    return result
   },
   downloadMarks: async (options: RecordDataDownloadOptions = {}) => {
     const path = '.data'
@@ -640,7 +671,7 @@ const useMarkStore = create<MarkState>((set, get) => ({
       }
     }
     if (hasRemoteData) {
-      try { validateRecordSnapshot(result) }
+      try { result = normalizeRemoteRecordSnapshot(result) }
       catch { throw syncDataError('INVALID_SCHEMA', `${primaryBackupMethod} / ${path}/${filename}`) }
       if (options.fetchOnly) return result
       if (options.preserveLegacyTags !== false) result = preserveLegacyRecordTags(result, await getAllMarks())
@@ -655,6 +686,7 @@ const useMarkStore = create<MarkState>((set, get) => ({
       }
     }
     set({ syncState: false })
+    if (options.fetchOnly && !hasRemoteData && !options.allowMissingRemote) throw new Error('SYNC_RECORDS_MISSING')
     return options.fetchOnly && !hasRemoteData ? getAllMarks() : result
   },
 }))

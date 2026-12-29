@@ -12,6 +12,7 @@ const EDGE_GAP = 4
 const CLIPPING_OVERFLOW = /^(auto|scroll|hidden|clip|overlay)$/
 
 interface TableScrollPosition {
+  viewportId: string
   table: HTMLElement
   left: number
   top: number
@@ -40,17 +41,6 @@ function getVisibleBounds(viewport: HTMLElement) {
     if (element === viewport || CLIPPING_OVERFLOW.test(style.overflowY)) {
       bounds.top = Math.max(bounds.top, rect.top + element.clientTop)
       bounds.bottom = Math.min(bounds.bottom, rect.top + element.clientTop + element.clientHeight)
-    }
-  }
-
-  const toolbar = viewport.closest('.tiptap-editor')?.querySelector<HTMLElement>('.mobile-writing-toolbar')
-  if (toolbar) {
-    const style = getComputedStyle(toolbar)
-    const rect = toolbar.getBoundingClientRect()
-    if (style.display !== 'none' && style.visibility !== 'hidden'
-      && rect.width > 0 && rect.height > 0 && rect.bottom >= bounds.bottom
-      && rect.right > bounds.left && rect.left < bounds.right) {
-      bounds.bottom = Math.min(bounds.bottom, rect.top)
     }
   }
 
@@ -107,6 +97,8 @@ export function TableScrollbar({
         const visibleHeight = bounds.bottom - bounds.top
         for (const table of tables) {
           const maxScrollLeft = table.scrollWidth - table.clientWidth
+          table.toggleAttribute('data-fade-left', table.scrollLeft > 1)
+          table.toggleAttribute('data-fade-right', maxScrollLeft - table.scrollLeft > 1)
           if (maxScrollLeft <= 1) continue
 
           const rect = table.getBoundingClientRect()
@@ -120,6 +112,7 @@ export function TableScrollbar({
             || rect.bottom <= bounds.bottom + 1 || right - left <= 1) continue
 
           next = {
+            viewportId: viewport.id,
             table,
             left,
             top: bounds.bottom - SCROLLBAR_HEIGHT - EDGE_GAP,
@@ -130,7 +123,7 @@ export function TableScrollbar({
         }
       }
 
-      setPosition(current => current?.table === next?.table
+      setPosition(current => current?.viewportId === next?.viewportId && current?.table === next?.table
         && current?.left === next?.left && current?.top === next?.top
         && current?.width === next?.width && current?.maxScrollLeft === next?.maxScrollLeft
         && current?.scrollLeft === next?.scrollLeft ? current : next)
@@ -184,7 +177,7 @@ export function TableScrollbar({
   const syncTableScroll = (scrollLeft: number) => {
     if (!position?.table.isConnected) return
     const table = position.table
-    table.scrollLeft = Math.max(0, Math.min(position.maxScrollLeft, scrollLeft))
+    table.scrollTo({ left: Math.max(0, Math.min(position.maxScrollLeft, scrollLeft)), behavior: 'instant' })
     setPosition(current => current?.table === table && current.scrollLeft !== table.scrollLeft
       ? { ...current, scrollLeft: table.scrollLeft } : current)
   }
@@ -231,7 +224,7 @@ export function TableScrollbar({
         className="data-horizontal:h-4"
         role="scrollbar"
         aria-label={t('tableHorizontalScrollbar')}
-        aria-controls={scrollContainerRef.current?.id}
+        aria-controls={position.viewportId || undefined}
         aria-orientation="horizontal"
         aria-valuemin={0}
         aria-valuemax={Math.round(position.maxScrollLeft)}

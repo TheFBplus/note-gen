@@ -1,25 +1,31 @@
 import { invoke } from '@tauri-apps/api/core'
-import { BaseDirectory, exists, mkdir, readFile, readTextFile, writeFile } from '@tauri-apps/plugin-fs'
+import { BaseDirectory, exists, lstat, mkdir, readFile, readTextFile, writeFile } from '@tauri-apps/plugin-fs'
 import { join } from '@tauri-apps/api/path'
 import { Store } from '@tauri-apps/plugin-store'
 import { executeRecordTransaction, getDb } from '@/db'
+import { supportsSelfHostedSync } from '@/lib/check'
+import { isBM25CacheFile } from '@/config/sync-exclusions'
 import { SelfHostedApiError } from './client'
 import {
   authenticatedClient, isSelfHostedAuthenticationError, isSelfHostedSecureStorageError, reconcilePersonalWorkspaceObjects,
-  markProfileReauthenticationRequired, secureDelete, getProfile,
+  markProfileReauthenticationRequired, secureDelete, getProfile, selfHostedSessionNeedsLogin, usesLocalSelfHostedCredentials,
 } from './profile'
 import { decryptPackedJson, encodeUtf8Base64Url, loadWorkspaceKey, objectAssociatedData } from './crypto'
 import {
   enqueueAssetSnapshot,
   enqueueFileSnapshot,
   enqueueFolderSnapshot,
+  isWikiOutboxNote,
   materializeOutbox,
+  replaceUnsafeOfficialSettingsCommand,
 } from './outbox'
 import { applyStructuredPayload, deleteStructuredObject } from './structured'
 import { enabledPersonalSyncKinds, isPersonalSyncKindEnabled } from './domains'
 import { hydratePersonalAssets } from './personal-assets'
 import { hasPendingPersonalMutation, pendingPersonalChangesForEvent } from './pending-personal'
 import { recoverPersonalRevisionConflicts } from './personal-recovery'
+import { sanitizeOfficialSettingsPayload } from './official-settings'
+import { isOfficialSyncOrigin, isOfficialSyncWebSocketUrl } from './service-source'
 import { discoverLibraryWorkspaces, ensureManagedWorkspaceKeys, getCurrentWorkspaceRoot, reconcileLibraryFiles } from './workspaces'
 import { bytesToBase64Url, downloadAsset, hashBytes } from './blob'
 import type { SyncBootstrapPage, SyncEvent, SyncObjectKind, SyncSession } from './protocol'
@@ -27,15 +33,20 @@ import { applyConversationTombstones, type SelfHostedSnapshotObject } from './sn
 import emitter from '@/lib/emitter'
 import useSyncStore from '@/stores/sync'
 import { withSelfHostedPrepareLock } from './prepare-lock'
+import { queuedObjectId, readLibraryQueueConflicts } from './queue-conflicts'
+import { readReceivedFolderMoves, readReceivedPathMoves } from './received-path-moves'
 import { ensureWorkspaceDirectory } from '@/lib/managed-workspace'
 import type { SwitchOperationProgress } from '@/lib/sync/platform-switch-plan'
 import {
+  editorPathsCouldReferToSameFile,
   editorPathsReferToSameFile,
   getEditorPathMutationRevision,
+  lockEditorPathsForMutation,
   markEditorPathMutation,
   prepareActiveEditorDeactivation,
   prepareActiveEditorPathMutationDurably,
   runEditorPathWriteTransaction,
+  workspaceRootsReferToSameLocation,
 } from '@/lib/editor-deactivation'
 
 class PendingPathMove extends Error {
@@ -44,6 +55,12 @@ class PendingPathMove extends Error {
 
 class PendingLocalChange extends Error {
   constructor() { super('SELF_HOSTED_LOCAL_CHANGES_PENDING') }
+}
+
+const NOTE_REVISION_CONFLICT = 'SELF_HOSTED_REVISION_CONFLICT'
+
+class PendingNoteConflict extends Error {
+  constructor() { super(NOTE_REVISION_CONFLICT) }
 }
 
 interface Binding {
@@ -55,10 +72,14 @@ interface Binding {
   pulledSequence: string
   appliedSequence: string
   bindingState: 'bound' | 'bootstrapping' | 'epoch-changed'
+  isolatedNoteConflicts?: Map<string, string>
 }
 
 interface OutboxRow {
   commandId: string
+  effectiveKind: string | null
+  mappingPath: string | null
+  sourcePath: string | null
   sourceChangeIds: string
   payload: string
   attemptCount: number
@@ -66,6 +87,7 @@ interface OutboxRow {
 }
 
 type SyncItemProgress = Pick<SwitchOperationProgress, 'current' | 'total' | 'path'>
+type LibrarySyncActivity = { phase: 'syncing' | 'waiting'; error?: never } | { phase: 'failed'; error: string }
 
 export class SelfHostedSyncRuntime {
   #manualRetryRequested = false
@@ -87,6 +109,28 @@ export class SelfHostedSyncRuntime {
   #progressListeners = new Set<(progress: SwitchOperationProgress) => void>()
   #conflictResolution: Promise<void> | null = null
   #lastLibraryDiscoveryAt = 0
+  #receivedLibraries = new Map<string, { profileId: string; localRoot: string; epoch: string; writable: boolean }>()
+  #libraryActivity = new Map<string, LibrarySyncActivity>()
+  #checkingLibrary: string | null = null
+
+  /** A bound directory may still be empty or midway through its first snapshot. */
+  getReceivedLibrary(workspaceId: string) {
+    return this.#stopped ? undefined : this.#receivedLibraries.get(workspaceId)
+  }
+
+  getLibraryActivity(workspaceId: string): LibrarySyncActivity | undefined {
+    return this.#secureStoragePaused ? { phase: 'failed', error: 'self-hosted-secure-storage-unavailable' }
+      : this.#libraryActivity.get(workspaceId)
+  }
+
+  #setLibraryActivity(binding: Binding, activity?: LibrarySyncActivity) {
+    if (binding.workspaceType !== 'library' || !binding.localRoot || this.#stopped) return
+    const previous = this.#libraryActivity.get(binding.workspaceId)
+    if (previous?.phase === activity?.phase && previous?.error === activity?.error) return
+    if (activity) this.#libraryActivity.set(binding.workspaceId, activity)
+    else this.#libraryActivity.delete(binding.workspaceId)
+    emitter.emit('self-hosted-library-activity', { localRoot: binding.localRoot })
+  }
 
   async withConflictResolution<T>(operation: () => Promise<T>): Promise<T> {
     const previous = this.#conflictResolution
@@ -107,7 +151,7 @@ export class SelfHostedSyncRuntime {
   }
 
   start(reason: 'startup' | 'manual-retry' = 'startup') {
-    if (this.#secureStoragePaused) return
+    if (!supportsSelfHostedSync() || this.#secureStoragePaused) return
     this.#stopped = false
     void this.wake(reason)
   }
@@ -140,6 +184,9 @@ export class SelfHostedSyncRuntime {
 
   stop() {
     this.#stopped = true
+    this.#receivedLibraries.clear()
+    this.#libraryActivity.clear()
+    this.#checkingLibrary = null
     this.#lastLibraryDiscoveryAt = 0
     this.#socketGeneration++
     if (this.#socketRetryTimer) clearTimeout(this.#socketRetryTimer)
@@ -149,6 +196,7 @@ export class SelfHostedSyncRuntime {
     this.#socketWorkspaceSignature = ''
     this.#presence = null
     this.#presenceOwner = null
+    useSyncStore.getState().setSelfHostedRealtimeFallback(false)
     if (this.#timer) clearTimeout(this.#timer)
     this.#timer = null
   }
@@ -232,7 +280,7 @@ export class SelfHostedSyncRuntime {
   }
 
   wake(reason: string): Promise<void> {
-    if (this.#secureStoragePaused) return Promise.resolve()
+    if (!supportsSelfHostedSync() || this.#secureStoragePaused) return Promise.resolve()
     if (reason === 'manual-retry') this.#manualRetryRequested = true
     // A collaborative drain can request a wake while the editor resolver is
     // waiting for that drain. Defer sending without making it await itself.
@@ -258,6 +306,7 @@ export class SelfHostedSyncRuntime {
     this.#running = true
     const completion = this.#runWake(reason)
     this.#wakeCompletion = completion
+    useSyncStore.setState({ selfHostedSyncRunning: true })
     return completion
   }
 
@@ -278,41 +327,32 @@ export class SelfHostedSyncRuntime {
         const sessions: Array<{ profileId: string; session: SyncSession }> = []
         for (const binding of bindings) {
           if (this.#stopped) break
+          const bindingErrors = new Set<string>()
           try {
-            if (manualRetry) {
-              const database = await getDb()
-              const acknowledged = await releaseAcknowledgedRevisionConflicts(binding)
-              if (acknowledged && binding.workspaceType === 'library') {
-                // Refresh the accepted base before scanning the kept local
-                // file again, otherwise its old bytes would create the same
-                // rejected command on every retry.
-                binding.bindingState = 'epoch-changed'
-                await setBindingState(binding.workspaceId, 'epoch-changed')
-              }
-              await database.execute(
-                "update self_hosted_outbox set next_attempt_at = 0 where workspace_id = $1 and state = 'retry'",
-                [binding.workspaceId],
-              )
-              await database.execute(
-                `update self_hosted_local_changes set next_attempt_at = 0
-                 where state = 'pending' and (workspace_id = $1 or (workspace_id is null and $2 = 'account-data'))`,
-                [binding.workspaceId, binding.workspaceType],
-              )
-            }
-            const session = await this.#syncBinding(binding, errors)
+            const session = await this.#syncBinding(binding, bindingErrors, manualRetry)
             if (session) sessions.push({ profileId: binding.profileId, session })
+            if (this.#libraryActivity.get(binding.workspaceId)?.phase === 'syncing') {
+              const error = !this.#receivedLibraries.has(binding.workspaceId) && [...bindingErrors]
+                .find(message => message !== 'remote_path_move_pending' && message !== 'SELF_HOSTED_LOCAL_CHANGES_PENDING')
+              this.#setLibraryActivity(binding, error ? { phase: 'failed', error } : undefined)
+            }
           } catch (error) {
+            this.#receivedLibraries.delete(binding.workspaceId)
+            const message = error instanceof Error ? error.message : String(error)
+            this.#setLibraryActivity(binding, { phase: 'failed', error: message })
             if (error instanceof SelfHostedApiError && (error.status === 0 || error.status >= 500)) {
               useSyncStore.getState().setSelfHostedServiceAvailable(false)
             }
             if (isSelfHostedAuthenticationError(error) || isSelfHostedSecureStorageError(error)) throw error
-            errors.add(error instanceof Error ? error.message : String(error))
+            errors.add(message)
             console.warn('[self-hosted-sync] Workspace synchronization failed', {
               reason,
               workspaceId: binding.workspaceId,
               workspaceType: binding.workspaceType,
               error,
             })
+          } finally {
+            for (const error of bindingErrors) errors.add(error)
           }
         }
         if (!this.#stopped && sessions.length > 0) this.#connectSocket(sessions[0].profileId, sessions.map(item => item.session))
@@ -323,21 +363,30 @@ export class SelfHostedSyncRuntime {
         this.#pauseForSecureStorage()
       } else if (isSelfHostedAuthenticationError(error)) {
         const bindings = await listBindings()
-        await Promise.all(bindings.map(binding => markProfileReauthenticationRequired(binding.profileId)))
-        this.#stopped = true
-        this.#socket?.close()
-        this.#socket = null
-        this.#socketWorkspaceSignature = ''
+        const profileIds = [...new Set(bindings.map(binding => binding.profileId))]
+        // The request already invalidated the rejected local token atomically.
+        // An older request must not clear a session established in the meantime.
+        const localCredentials = usesLocalSelfHostedCredentials()
+        if (!localCredentials) await Promise.all(profileIds.map(id => markProfileReauthenticationRequired(id)))
+        const shouldStop = !localCredentials || (await Promise.all(profileIds.map(selfHostedSessionNeedsLogin))).some(Boolean)
+        if (shouldStop) {
+          this.#stopped = true
+          this.#receivedLibraries.clear()
+          this.#socket?.close()
+          this.#socket = null
+          this.#socketWorkspaceSignature = ''
+        }
       } else {
         console.warn('[self-hosted-sync] Synchronization paused until the next retry', { reason, error })
       }
     } finally {
-      emitter.emit('sync-engine-completed', { provider: 'selfHosted', errors: [...errors] })
       this.#running = false
       this.#wakeCompletion = null
       if (!this.#stopped) {
         this.#timer = setTimeout(() => void this.wake('network'), 30_000)
       }
+      useSyncStore.setState({ selfHostedSyncRunning: false })
+      emitter.emit('sync-engine-completed', { provider: 'selfHosted', errors: [...errors] })
     }
   }
 
@@ -365,24 +414,40 @@ export class SelfHostedSyncRuntime {
     }
   }
 
-  async #syncBinding(binding: Binding, errors: Set<string>) {
+  async #syncBinding(binding: Binding, errors: Set<string>, manualRetry: boolean) {
+    this.#checkingLibrary = binding.workspaceType === 'library' ? binding.workspaceId : null
+    const received = this.#receivedLibraries.get(binding.workspaceId)
+    if (received && (received.localRoot !== binding.localRoot || received.profileId !== binding.profileId
+      || received.epoch !== binding.syncEpoch || binding.bindingState !== 'bound')) {
+      this.#receivedLibraries.delete(binding.workspaceId)
+    }
     if (binding.workspaceType === 'library' && binding.localRoot) {
       await ensureWorkspaceDirectory(binding.localRoot)
     }
     const report = (
       startupTask: NonNullable<SwitchOperationProgress['startupTask']>,
       value: Partial<Omit<SwitchOperationProgress, 'phase' | 'kind' | 'startupTask'>> = {},
-    ) => this.#reportProgress({ startupTask, source: 'remote', path: binding.localRoot ?? undefined, current: 0, total: 0, ...value })
+    ) => {
+      if (binding.workspaceType === 'library' && !this.#receivedLibraries.has(binding.workspaceId)
+        && (startupTask === 'connect' || !this.#libraryActivity.has(binding.workspaceId))) {
+        this.#setLibraryActivity(binding, { phase: 'syncing' })
+      }
+      this.#reportProgress({ startupTask, source: 'remote', path: binding.localRoot ?? undefined, current: 0, total: 0, ...value })
+    }
     report('connect')
-    if (binding.workspaceType !== 'account-data') await assertNoUnresolvedRevisionCommands(binding.workspaceId)
     const { profile, client } = await authenticatedClient(binding.profileId)
     if (this.#stopped) return null
+    const official = isOfficialSyncOrigin(profile.serverUrl)
+    if (!official) await prepareBindingRetry(binding, manualRetry)
     let session: SyncSession
     try {
       session = await client.syncSession(
         binding.workspaceId,
-        binding.appliedSequence,
-        binding.bindingState === 'epoch-changed' ? undefined : binding.syncEpoch ?? undefined,
+        // The inbox may contain all events beyond a held note. Negotiate
+        // retention against the durable pull cursor and ACK only through apply.
+        binding.workspaceType === 'library' && binding.bindingState === 'bound'
+          ? binding.pulledSequence : binding.appliedSequence,
+        official || binding.bindingState !== 'epoch-changed' ? binding.syncEpoch ?? undefined : undefined,
       )
     } catch (error) {
       if (!(error instanceof SelfHostedApiError)
@@ -391,19 +456,32 @@ export class SelfHostedSyncRuntime {
         useSyncStore.getState().setSelfHostedServiceAvailable(false)
       }
       if (error instanceof SelfHostedApiError && error.body.code === 'sync_epoch_changed') {
+        this.#receivedLibraries.delete(binding.workspaceId)
+        if (official) await this.#requireOfficialEpochReview(binding)
         await setBindingState(binding.workspaceId, 'epoch-changed')
         this.#rerun = true
         return null
       }
       if (error instanceof SelfHostedApiError && (error.status === 403 || error.status === 404)) {
+        this.#receivedLibraries.delete(binding.workspaceId)
         await revokeBindingAccess(binding.workspaceId)
         return null
       }
       throw error
     }
     if (this.#stopped) return null
+    const writable = session.workspace.capabilities.includes('content.create') && session.workspace.capabilities.includes('content.update')
+    if (received && (received.epoch !== session.syncEpoch || received.writable !== writable
+      || session.latestSequence !== binding.appliedSequence || !session.protocol.compatible)) {
+      this.#receivedLibraries.delete(binding.workspaceId)
+    }
+    if (official && binding.syncEpoch && session.syncEpoch !== binding.syncEpoch) {
+      await this.#requireOfficialEpochReview(binding)
+    }
+    if (official) await prepareBindingRetry(binding, manualRetry)
+    await refreshLibraryQueueConflicts(binding, errors)
     if (!session.protocol.compatible) {
-      useSyncStore.getState().setSelfHostedServiceAvailable(false)
+      useSyncStore.getState().setSelfHostedServiceAvailable(false, 'protocol-mismatch')
       await setBindingState(binding.workspaceId, 'protocol-incompatible')
       return null
     }
@@ -415,12 +493,13 @@ export class SelfHostedSyncRuntime {
     )
     if (this.#stopped) return null
     if (await recoverPersonalRevisionConflicts(binding, session, errors)) this.#rerun = true
+    const isDocumentSubscribed = (objectId: string) => this.#documentSubscriptions.has(`${binding.workspaceId}\0${objectId}`)
     const pushAvailableOutbox = async (pathMovesOnly = false) => {
       try {
-        return await pushOutbox(binding, session, pathMovesOnly, errors)
+        return await pushOutbox(binding, session, pathMovesOnly, errors, activity => this.#setLibraryActivity(binding, activity))
       } catch (error) {
         if (binding.workspaceType !== 'account-data' || !(error instanceof Error)
-          || error.message !== 'SELF_HOSTED_REVISION_CONFLICT') throw error
+          || error.message !== NOTE_REVISION_CONFLICT) throw error
         // Recover the existing queue as well as a rejection from this round.
         // Retrying uses a fresh command id and a fresh server CAS base.
         if (await recoverPersonalRevisionConflicts(binding, session, errors)) this.#rerun = true
@@ -434,12 +513,25 @@ export class SelfHostedSyncRuntime {
       || await hasIncompleteBootstrap(binding)
       || await hasAmbiguousTombstonedLibraryFile(binding)
     ) {
+      this.#receivedLibraries.delete(binding.workspaceId)
       // A pending rename owns its local paths until its frozen commands reach
       // the server. Do not enter bootstrap and replay the old paths meanwhile.
       if ((await pendingPathMovesForBinding(binding)).length > 0) {
         report('push')
         if (await pushAvailableOutbox(true)) this.#rerun = true
         return session
+      }
+      if (binding.workspaceType === 'library' && binding.syncEpoch === session.syncEpoch
+        && session.cursor.state !== 'ahead' && (await readReceivedPathMoves(binding.workspaceId)).length > 0) {
+        // Complete any already-started disk move through its original inbox
+        // row before a bootstrap snapshot can supersede the intermediate path.
+        report('apply')
+        const recovery = await applyInbox(binding, binding.pulledSequence, profile.deviceId, isDocumentSubscribed)
+        if (this.#stopped) return null
+        if ((await readReceivedPathMoves(binding.workspaceId)).length > 0) {
+          errors.add(recovery.error?.message ?? 'remote_path_move_pending')
+          return session
+        }
       }
       if (binding.workspaceType === 'account-data') {
         // A bootstrap must not replace a row while its local edit or delete
@@ -464,9 +556,19 @@ export class SelfHostedSyncRuntime {
           if (this.#stopped) return null
         } while (hasMore)
       }
-      await setBindingState(binding.workspaceId, 'bootstrapping')
+      // Keep the existing binding available to the editor conflict resolver.
+      if (binding.bindingState !== 'bound' || !binding.isolatedNoteConflicts?.size) {
+        await setBindingState(binding.workspaceId, 'bootstrapping')
+      }
       report('bootstrap')
-      await bootstrapBinding(binding, session, errors, value => report('bootstrap', value))
+      try {
+        await bootstrapBinding(binding, session, errors, value => report('bootstrap', value))
+      } catch (error) {
+        if (!(error instanceof PendingNoteConflict)) throw error
+        errors.add(error.message)
+        await refreshBindingStores(binding)
+        return session
+      }
       report('refresh', { source: 'local' })
       await refreshBindingStores(binding)
       if (this.#stopped) return null
@@ -484,11 +586,13 @@ export class SelfHostedSyncRuntime {
     if (this.#stopped) return null
     if (binding.workspaceType === 'library' && binding.localRoot) {
       report('scanFiles', { source: 'local' })
+      await cleanupMovedFolders(binding)
       await reconcileLibraryFiles(
         binding.workspaceId,
         binding.localRoot,
         session.workspace.capabilities.includes('content.update'),
         value => report('scanFiles', { source: 'local', ...value }),
+        new Set(binding.isolatedNoteConflicts?.values()),
       )
     }
     if (this.#stopped) return null
@@ -515,13 +619,16 @@ export class SelfHostedSyncRuntime {
     if (await pushAvailableOutbox()) this.#rerun = true
     if (this.#stopped) return null
     report('pull')
-    await pullEvents(binding, session, value => report('pull', value))
+    const pulledThrough = await pullEvents(binding, session, value => report('pull', value))
+    // A page can arrive after session negotiation advertised an unchanged cursor.
+    if (pulledThrough !== binding.appliedSequence) this.#receivedLibraries.delete(binding.workspaceId)
     if (this.#stopped) return null
     report('apply')
     const application = await applyInbox(
       binding,
+      pulledThrough,
       profile.deviceId,
-      objectId => this.#documentSubscriptions.has(`${binding.workspaceId}\0${objectId}`),
+      isDocumentSubscribed,
       value => report('apply', value),
       () => report('refresh', { source: 'local' }),
     )
@@ -543,10 +650,35 @@ export class SelfHostedSyncRuntime {
         ? appliedThrough : session.cursor.acknowledged
       await updateCursor(binding.workspaceId, appliedThrough, acknowledged)
     }
-    if (application.error) throw application.error
+    if (application.error) {
+      this.#receivedLibraries.delete(binding.workspaceId)
+      if (!(application.error instanceof PendingNoteConflict || application.error instanceof PendingPathMove)) {
+        throw application.error
+      }
+      errors.add(application.error.message)
+    }
+    if (!application.error && binding.workspaceType === 'library' && binding.localRoot
+      && appliedThrough === pulledThrough && BigInt(appliedThrough) >= BigInt(session.latestSequence)
+      && !this.#stopped && this.#checkingLibrary === binding.workspaceId && !this.#receivedLibraries.has(binding.workspaceId)) {
+      this.#receivedLibraries.set(binding.workspaceId, {
+        profileId: binding.profileId, localRoot: binding.localRoot, epoch: session.syncEpoch, writable,
+      })
+    }
     await pruneDurableSyncHistory(binding.workspaceId)
     emitter.emit('self-hosted-binding-ready', { workspaceId: binding.workspaceId })
     return session
+  }
+
+  async #requireOfficialEpochReview(binding: Binding): Promise<never> {
+    // A server restore can reuse an older revision number for different data.
+    // Keep the old epoch and queued work until that state is reviewed.
+    if (binding.bindingState !== 'epoch-changed') await setBindingState(binding.workspaceId, 'epoch-changed')
+    this.#socketGeneration++
+    const socket = this.#socket
+    this.#socket = null
+    this.#socketWorkspaceSignature = ''
+    socket?.close()
+    throw new Error('SELF_HOSTED_SYNC_EPOCH_REVIEW_REQUIRED')
   }
 
   #connectSocket(profileId: string, sessions: SyncSession[]) {
@@ -561,8 +693,14 @@ export class SelfHostedSyncRuntime {
     this.#socket = null
     previousSocket?.close()
     this.#socketWorkspaceSignature = workspaceSignature
-    void authenticatedClient(profileId).then(async ({ accessToken }) => {
+    void authenticatedClient(profileId).then(async ({ accessToken, profile }) => {
       if (this.#stopped || generation !== this.#socketGeneration || this.#socketWorkspaceSignature !== workspaceSignature) return
+      const untrustedRealtime = isOfficialSyncOrigin(profile.serverUrl) && !isOfficialSyncWebSocketUrl(first.websocketUrl)
+      useSyncStore.getState().setSelfHostedRealtimeFallback(untrustedRealtime)
+      if (untrustedRealtime) {
+        console.warn('[self-hosted-sync] Ignoring an unexpected official WebSocket origin; using HTTP polling')
+        return
+      }
       const socket = new WebSocket(first.websocketUrl)
       this.#socket = socket
       const authTimeout = setTimeout(() => {
@@ -579,6 +717,13 @@ export class SelfHostedSyncRuntime {
       socket.addEventListener('message', event => {
         if (this.#socket !== socket) return
         const message = JSON.parse(String(event.data)) as { type?: string; workspaceId?: string }
+        // A notice can arrive while the previous pull is applying or acknowledging.
+        // Only the next session can confirm that content and permissions are current.
+        if (message.workspaceId && (message.type === 'workspace.changed' || message.type === 'workspace.members-changed'
+          || message.type === 'workspace.access-revoked')) {
+          this.#receivedLibraries.delete(message.workspaceId)
+          if (this.#checkingLibrary === message.workspaceId) this.#checkingLibrary = null
+        }
         for (const listener of this.#realtimeListeners) listener(message)
         if (message.type === 'authenticated') {
           clearTimeout(authTimeout)
@@ -637,6 +782,27 @@ export class SelfHostedSyncRuntime {
   }
 }
 
+async function prepareBindingRetry(binding: Binding, manualRetry: boolean) {
+  if ((manualRetry || binding.workspaceType === 'library') && await releaseAcknowledgedRevisionConflicts(binding)
+    && binding.workspaceType === 'library') {
+    // Refresh the accepted base before scanning the kept local file again.
+    binding.bindingState = 'epoch-changed'
+    await setBindingState(binding.workspaceId, 'epoch-changed')
+  }
+  if (manualRetry) {
+    const database = await getDb()
+    await database.execute(
+      "update self_hosted_outbox set next_attempt_at = 0 where workspace_id = $1 and state = 'retry'",
+      [binding.workspaceId],
+    )
+    await database.execute(
+      `update self_hosted_local_changes set next_attempt_at = 0
+       where state = 'pending' and (workspace_id = $1 or (workspace_id is null and $2 = 'account-data'))`,
+      [binding.workspaceId, binding.workspaceType],
+    )
+  }
+}
+
 async function hasCoveredFailedInbox(binding: Binding) {
   const database = await getDb()
   const rows = await database.select<Array<{ found: number }>>(
@@ -669,7 +835,7 @@ async function hasAmbiguousTombstonedLibraryFile(binding: Binding) {
     [binding.workspaceId],
   )
   for (const row of rows) {
-    if (await exists(await join(binding.localRoot, row.relativePath))) return true
+    if (!isBM25CacheFile(row.relativePath) && await exists(await join(binding.localRoot, row.relativePath))) return true
   }
   return false
 }
@@ -695,7 +861,7 @@ async function recoverUncoveredTombstonedPortableFiles(
     [binding.workspaceId],
   )
   for (const row of rows) {
-    if (authoritativeObjectIds.has(row.objectId)) continue
+    if (authoritativeObjectIds.has(row.objectId) || (row.kind !== 'folder' && isBM25CacheFile(row.relativePath))) continue
     if (!await exists(await join(binding.localRoot, row.relativePath))) continue
     // A tombstone omitted from the authoritative snapshot has been garbage
     // collected remotely. Treat the still-present local path as an explicit
@@ -765,6 +931,8 @@ async function pruneDurableSyncHistory(workspaceId: string) {
     `delete from self_hosted_inbox where rowid in (
        select rowid from self_hosted_inbox
        where workspace_id = $1 and state = 'applied'
+         and cast(sequence as integer) <= (select cast(acknowledged_sequence as integer)
+           from self_hosted_cursors where workspace_id = $1)
        order by cast(sequence as integer) limit 2000
      )`,
     [workspaceId],
@@ -805,7 +973,8 @@ async function listBindings(): Promise<Binding[]> {
   `)
 }
 
-async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly = false, errors?: Set<string>) {
+async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly: boolean, errors: Set<string>,
+  onWikiTransfer: (activity: LibrarySyncActivity) => void) {
   const database = await getDb()
   const profile = binding.workspaceType === 'account-data' ? await getProfile(binding.profileId) : null
   if (binding.workspaceType === 'account-data' && !profile) throw new Error('自托管同步配置不存在')
@@ -813,11 +982,11 @@ async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly 
   // Filter before LIMIT so paused domains cannot occupy the whole batch.
   // Materialized payloads must obey the same dependency and deletion rules
   // as newly captured changes, including nested conflict resolutions.
+  // An earlier note command still owns its place while waiting to retry.
   const rows = await database.select<OutboxRow[]>(
-    `with candidates as (
+    `with outstanding as (
        select o.*, o.rowid as outboxRowId, m.kind as mappingKind, m.relative_path as mappingPath,
-         coalesce(json_extract(o.payload, '$.objectId'), json_extract(o.payload, '$.objectResolution.objectId'),
-           json_extract(o.payload, '$.resolution.objectId'),
+         coalesce(${queuedObjectId('o')},
            (select object_id from self_hosted_conflicts where workspace_id = o.workspace_id
              and id = json_extract(o.payload, '$.conflictId') limit 1)) as effectiveObjectId,
          coalesce(json_extract(o.payload, '$.kind'), json_extract(o.payload, '$.objectResolution.kind'),
@@ -828,16 +997,19 @@ async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly 
        from self_hosted_outbox o
        left join self_hosted_object_mappings m
          on m.workspace_id = o.workspace_id
-        and m.object_id = coalesce(json_extract(o.payload, '$.objectId'),
-          json_extract(o.payload, '$.objectResolution.objectId'), json_extract(o.payload, '$.resolution.objectId'))
-       where o.workspace_id = $1 and o.state in ('pending', 'retry') and o.next_attempt_at <= $2
+        and m.object_id = ${queuedObjectId('o')}
+       where o.workspace_id = $1 and o.state in ('pending', 'retry')
          and ($4 = 0 or o.command_type = 'path-move')
+     ), candidates as (
+       select * from outstanding where next_attempt_at <= $2
      ), commandBlobRefs as (
        select c.command_id, refs.value as blobId from candidates c join json_each(c.payload, '$.blobRefs') refs
        union select c.command_id, refs.value from candidates c join json_each(c.payload, '$.objectResolution.blobRefs') refs
        union select c.command_id, refs.value from candidates c join json_each(c.payload, '$.resolution.blobRefs') refs
      )
-     select command_id as commandId, source_change_ids as sourceChangeIds,
+     select command_id as commandId, source_change_ids as sourceChangeIds, effectiveKind, mappingPath,
+       (select c.local_key from self_hosted_local_changes c where c.id = json_extract(o.source_change_ids, '$[0]')
+          and c.domain in ('file', 'asset')) as sourcePath,
        payload, attempt_count as attemptCount, restore_local_snapshot as restoreLocalSnapshot
      from candidates o
      where ($5 = 'library' or (
@@ -854,7 +1026,14 @@ async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly 
                  and json_extract(asset.value, '$.blobId') = ref.blobId
              )
          ))
-     ))
+     )) and not exists (select 1 from json_each($9) where value = o.effectiveObjectId)
+       and ($5 <> 'library' or not exists (
+         select 1 from outstanding earlier where earlier.effectiveObjectId = o.effectiveObjectId
+           and earlier.effectiveKind = 'note'
+           and json_extract(earlier.payload, '$.type') in ('upsert-object', 'delete-object')
+           and (earlier.created_at < o.created_at
+             or (earlier.created_at = o.created_at and earlier.outboxRowId < o.outboxRowId))
+       ))
      order by
        case when json_extract(o.payload, '$.type') = 'delete-object' and o.mappingKind = 'folder' then 2
             when o.mappingKind = 'folder' then 0 else 1 end,
@@ -865,15 +1044,44 @@ async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly 
        o.created_at, o.outboxRowId limit $3`,
     [binding.workspaceId, Date.now(), session.limits.maxCommandsPerBatch, pathMovesOnly ? 1 : 0,
       binding.workspaceType, JSON.stringify(enabledPersonalSyncKinds(domainToggles)),
-      JSON.stringify(enabledPersonalSyncKinds(domainToggles, true)), domainToggles.attachments === false ? 0 : 1]
+      JSON.stringify(enabledPersonalSyncKinds(domainToggles, true)), domainToggles.attachments === false ? 0 : 1,
+      JSON.stringify([...(binding.isolatedNoteConflicts?.keys() ?? [])])]
   )
   if (rows.length === 0) return false
   let activatedCollaborativeObject = false
   let restoredPersonalSnapshot = false
   const commands: Record<string, unknown>[] = []
+  const wikiWrites = new Set<string>()
+  const official = profile !== null && isOfficialSyncOrigin(profile.serverUrl)
   for (const row of rows) {
+    if (binding.workspaceType === 'library' && row.effectiveKind !== 'folder'
+      && ((row.sourcePath && isBM25CacheFile(row.sourcePath)) || (row.mappingPath && isBM25CacheFile(row.mappingPath)))) {
+      const now = Date.now()
+      await executeRecordTransaction([
+        { sql: "update self_hosted_local_changes set state='superseded',updated_at=$1 where state='queued' and id in (select value from json_each($2))",
+          values: [now, row.sourceChangeIds] },
+        { sql: "update self_hosted_outbox set state='superseded',updated_at=$1 where command_id=$2",
+          values: [now, row.commandId] },
+      ])
+      continue
+    }
     const { command, changed } = parseOutboxCommand(row.payload)
+    if (official && row.effectiveKind === 'setting') {
+      const replacement = await replaceUnsafeOfficialSettingsCommand(binding.workspaceId, row, command)
+      if (replacement) {
+        row.commandId = replacement.commandId
+        row.payload = JSON.stringify(replacement)
+        row.attemptCount = 0
+        commands.push(replacement)
+        continue
+      }
+    }
     commands.push(command)
+    if (binding.workspaceType === 'library' && row.effectiveKind === 'note'
+      && (command.type === 'upsert-object' || command.type === 'append-update')
+      && isWikiOutboxNote(row.commandId, row.sourcePath, row.mappingPath)) {
+      wikiWrites.add(row.commandId)
+    }
     if (changed) {
       row.payload = JSON.stringify(command)
       await database.execute(
@@ -882,10 +1090,18 @@ async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly 
       )
     }
   }
+  if (commands.length === 0) return rows.length === session.limits.maxCommandsPerBatch
+  if (wikiWrites.size) onWikiTransfer({ phase: 'syncing' })
   const { client } = await authenticatedClient(binding.profileId)
-  const response = await client.pushCommands(
-    binding.workspaceId, commands, session.syncEpoch,
-  )
+  const response = await client.pushCommands(binding.workspaceId, commands, session.syncEpoch)
+  if (wikiWrites.size) {
+    const receipts = new Map(response.results.map(result => [result.commandId, result]))
+    const unconfirmed = [...wikiWrites].some(commandId => {
+      const result = receipts.get(commandId)
+      return !result || (result.code !== 'revision_conflict' && !['applied', 'conflict', 'rejected'].includes(result.status))
+    })
+    if (unconfirmed) onWikiTransfer({ phase: 'waiting' })
+  }
   let revisionConflicted = false
   for (const result of response.results) {
     const row = rows.find(candidate => candidate.commandId === result.commandId)
@@ -914,10 +1130,10 @@ async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly 
         activatedCollaborativeObject = true
         continue
       }
-      // A CAS rejection has not accepted this payload and has no durable
-      // server conflict object. Keep it locally and stop before pulling a
-      // snapshot that could overwrite the only remaining local edit.
+      // A CAS rejection has no durable server conflict object. Save the local
+      // bytes before allowing independent inbox and outbox work to continue.
       await preserveRejectedRevision(binding, row, result.revision)
+      if (wikiWrites.has(result.commandId)) onWikiTransfer({ phase: 'failed', error: 'WIKI_SYNC_FILE_CONFLICT' })
       revisionConflicted = true
       continue
     }
@@ -982,7 +1198,8 @@ async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly 
           `update self_hosted_outbox set state = 'pending', updated_at = $1
            where workspace_id = $2 and state = 'blocked'
              and json_extract(payload, '$.objectId') = $3
-             and coalesce(last_error_code, '') != 'revision_conflict'`,
+             and coalesce(last_error_code, '') != 'revision_conflict'
+             and coalesce(last_error_code, '') not like 'editor-resolution:%'`,
           [Date.now(), binding.workspaceId, command.objectId]
         )
         if (command.type === 'upsert-object') activatedCollaborativeObject = true
@@ -993,6 +1210,7 @@ async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly 
            where workspace_id = $2 and object_id = $3`,
           [Date.now(), binding.workspaceId, command.objectId]
         )
+        if (binding.workspaceType === 'library' && command.kind === 'note') activatedCollaborativeObject = true
       }
       if (result.status === 'applied' && !stalePersonalAck && command.type === 'upsert-object' && command.objectId) {
         await database.execute(
@@ -1002,6 +1220,7 @@ async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly 
         )
       }
       if (result.conflictId) await recordProtocolConflict(binding.workspaceId, command.objectId, result.conflictId)
+      if (result.status === 'conflict' && wikiWrites.has(result.commandId)) onWikiTransfer({ phase: 'failed', error: 'WIKI_SYNC_FILE_CONFLICT' })
       if (result.documentSequence && command.documentId && command.ciphertext) {
         await database.execute(
           `insert or replace into self_hosted_yjs_updates(
@@ -1026,6 +1245,7 @@ async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly 
       }
     } else {
       const retry = result.retryable === true && result.code !== 'checkpoint_not_current'
+      if (wikiWrites.has(result.commandId)) onWikiTransfer({ phase: 'failed', error: result.code ?? 'rejected' })
       const rejectedState = result.code === 'checkpoint_not_current' ? 'superseded' : 'failed'
       if (!retry) {
         for (const id of JSON.parse(row.sourceChangeIds) as number[]) {
@@ -1046,8 +1266,11 @@ async function pushOutbox(binding: Binding, session: SyncSession, pathMovesOnly 
     }
   }
   if (restoredPersonalSnapshot) await refreshBindingStores(binding)
-  if (revisionConflicted) throw new Error('SELF_HOSTED_REVISION_CONFLICT')
-  return activatedCollaborativeObject
+  if (revisionConflicted) {
+    if (binding.workspaceType === 'account-data') throw new Error(NOTE_REVISION_CONFLICT)
+    await refreshLibraryQueueConflicts(binding, errors)
+  }
+  return activatedCollaborativeObject || rows.length === session.limits.maxCommandsPerBatch
 }
 
 async function personalAckHasNewerRevision(workspaceId: string, objectId: string, revision: string) {
@@ -1161,13 +1384,16 @@ async function restorePersonalSnapshotStillAllowed(input: {
   return newer.length === 0
 }
 
-async function assertNoUnresolvedRevisionCommands(workspaceId: string) {
-  const rows = await (await getDb()).select<Array<{ commandId: string }>>(
-    `select command_id as commandId from self_hosted_outbox where workspace_id = $1 and state = 'blocked'
-       and (last_error_code = 'revision_conflict' or last_error_code like 'editor-resolution:%') limit 1`,
-    [workspaceId],
-  )
-  if (rows.length) throw new Error('SELF_HOSTED_REVISION_CONFLICT')
+async function refreshLibraryQueueConflicts(binding: Binding, errors?: Set<string>) {
+  if (binding.workspaceType !== 'library') return
+  const rows = await readLibraryQueueConflicts(binding.workspaceId)
+  const isolated = new Map<string, string>()
+  for (const row of rows) {
+    if (!row.objectId || !row.pathCasefold) throw new PendingNoteConflict()
+    isolated.set(row.objectId, row.pathCasefold)
+  }
+  binding.isolatedNoteConflicts = isolated
+  if (isolated.size) errors?.add(NOTE_REVISION_CONFLICT)
 }
 
 async function preserveRejectedRevision(binding: Binding, row: OutboxRow, revision?: string) {
@@ -1208,6 +1434,13 @@ async function releaseAcknowledgedRevisionConflicts(binding: Binding) {
      where o.workspace_id=$1 and o.state='blocked' and o.last_error_code='revision_conflict'
        and c.state='resolved-local-kept'`, [binding.workspaceId],
   )
+  if (binding.workspaceType === 'library' && rows.length) {
+    // Releasing a settings acknowledgement requires a library bootstrap. Keep
+    // other notes resolvable in the bound workspace until they are closed.
+    const acknowledged = new Set(rows.map(row => row.commandId))
+    const pending = await readLibraryQueueConflicts(binding.workspaceId)
+    if (pending.some(row => row.pathCasefold && !acknowledged.has(row.commandId))) return false
+  }
   for (const row of rows) {
     if (!row.copyPath || !isRevisionConflictCopyPath(row.copyPath)
       || !await exists(row.copyPath, { baseDir: BaseDirectory.AppData })) throw new Error('SELF_HOSTED_REVISION_CONFLICT')
@@ -1270,18 +1503,20 @@ async function pullEvents(binding: Binding, session: SyncSession, onProgress?: (
     await updatePulledCursor(binding.workspaceId, cursor)
     onProgress?.({ current: received, total: hasMore ? 0 : received })
   }
+  return cursor
 }
 
 async function applyInbox(
   binding: Binding,
+  pulledThrough: string,
   deviceId: string | null,
   isDocumentSubscribed: (objectId: string) => boolean,
   onProgress?: (progress: SyncItemProgress) => void,
   onRefresh?: () => void,
 ): Promise<{ through: string; error?: Error }> {
   const database = await getDb()
-  const rows = await database.select<Array<{ sequence: string; payload: string; state: string }>>(
-    `select sequence, payload, state from self_hosted_inbox
+  const rows = await database.select<Array<{ sequence: string; payload: string; state: string; errorCode: string | null }>>(
+    `select sequence, payload, state, error_code as errorCode from self_hosted_inbox
      where workspace_id = $1 and state in ('pending', 'failed', 'applied')
        and cast(sequence as integer) > cast($2 as integer)
      order by cast(sequence as integer)`,
@@ -1291,6 +1526,9 @@ async function applyInbox(
     ...row,
     event: JSON.parse(row.payload) as SyncEvent,
   }))
+  const unfinishedMoves = new Set(binding.workspaceType === 'library'
+    ? (await readReceivedPathMoves(binding.workspaceId)).map(move => move.objectId)
+    : [])
   // Object upserts and deletes are complete encrypted snapshots. When a device
   // reconnects after a burst of edits, applying every intermediate snapshot
   // causes thousands of redundant fsyncs and can prevent mobile clients from
@@ -1307,31 +1545,41 @@ async function applyInbox(
   let bindingStoresChanged = false
   let applicationError: Error | undefined
   let cursorBlocked = false
+  let stoppedOnError = false
+  let seenThrough = binding.appliedSequence
   const blockedObjects = new Set<string>()
   onProgress?.({ current: 0, total: parsedRows.length })
   for (const [index, row] of parsedRows.entries()) {
     const event = row.event
     const path = event.objectId ?? undefined
     onProgress?.({ path, current: index, total: parsedRows.length })
+    if (BigInt(row.sequence) !== BigInt(seenThrough) + BigInt(1)) break
+    seenThrough = row.sequence
     if (row.state === 'applied') {
       // A suspended/crashed process may have committed this row before it
       // saved the applied cursor. Recover the contiguous applied prefix;
       // pending or failed rows still pass through the normal apply gate.
-      if (!cursorBlocked) through = event.sequence
-      if (isCoalescibleSnapshot(event)) bindingStoresChanged = true
+      if (!cursorBlocked) {
+        through = event.sequence
+        if (isCoalescibleSnapshot(event)) bindingStoresChanged = true
+      }
       onProgress?.({ path, current: index + 1, total: parsedRows.length })
       continue
     }
-    if (event.objectId && blockedObjects.has(event.objectId)) continue
     try {
+      assertNoIsolatedNoteConflict(binding, event.objectId)
+      if (event.objectId && blockedObjects.has(event.objectId)) continue
       const supersededSnapshot = isCoalescibleSnapshot(event)
+        && !unfinishedMoves.has(event.objectId!)
         && latestSnapshotSequence.get(event.objectId!) !== row.sequence
       if (!supersededSnapshot) {
-        if (event.sourceDeviceId !== deviceId) {
+        if (event.sourceDeviceId !== deviceId && !await deferredSnapshotIsStale(binding, event, row.errorCode)) {
           const collaborativeSnapshotEcho = event.type === 'object.upserted'
             && event.objectId !== null
             && event.metadata.kind === 'note'
             && isDocumentSubscribed(event.objectId)
+            && !unfinishedMoves.has(event.objectId)
+            && await selfHostedSnapshotMatchesMappedNotePath(binding, event)
           if (collaborativeSnapshotEcho) {
             console.info('[self-hosted-sync] Deferred remote note snapshot to active collaboration', {
               workspaceId: binding.workspaceId,
@@ -1354,30 +1602,44 @@ async function applyInbox(
       if (!cursorBlocked) through = event.sequence
       onProgress?.({ path, current: index + 1, total: parsedRows.length })
     } catch (error) {
-      if (error instanceof PendingPathMove || error instanceof PendingLocalChange) {
-        await database.execute(
-          "update self_hosted_inbox set state = 'pending', error_code = $1 where workspace_id = $2 and sequence = $3",
-          [error.message, binding.workspaceId, event.sequence],
-        )
+      if (error instanceof PendingPathMove || error instanceof PendingLocalChange || error instanceof PendingNoteConflict) {
+        if (row.state !== 'pending' || row.errorCode !== error.message) {
+          await database.execute(
+            "update self_hosted_inbox set state = 'pending', error_code = $1 where workspace_id = $2 and sequence = $3",
+            [error.message, binding.workspaceId, event.sequence],
+          )
+        }
         applicationError ??= error
         cursorBlocked = true
         if (event.objectId) blockedObjects.add(event.objectId)
-        if (binding.workspaceType === 'account-data') continue
+        if (binding.workspaceType === 'account-data' || (event.objectId
+          && (error instanceof PendingNoteConflict || error instanceof PendingPathMove))) continue
+        applicationError = error
+        stoppedOnError = true
         break
       }
       await database.execute(
         "update self_hosted_inbox set state = 'failed', error_code = $1 where workspace_id = $2 and sequence = $3",
         [String(error instanceof Error ? error.message : error).slice(0, 120), binding.workspaceId, event.sequence]
       )
-      applicationError ??= error instanceof Error ? error : new Error(String(error))
+      const failure = error instanceof Error ? error : new Error(String(error))
+      applicationError ??= failure
       cursorBlocked = true
       if (event.objectId) blockedObjects.add(event.objectId)
       if (binding.workspaceType === 'account-data') continue
+      applicationError = failure
+      stoppedOnError = true
       break
     }
   }
   await cleanupDeletedFolders(binding)
+  await cleanupMovedFolders(binding)
   await updateAppliedCursor(binding.workspaceId, through)
+  if (!stoppedOnError && BigInt(seenThrough) < BigInt(pulledThrough)) {
+    // A missing durable row must be fetched again before it can be ACKed.
+    await updatePulledCursor(binding.workspaceId, seenThrough)
+    applicationError = new Error('remote_inbox_sequence_gap')
+  }
   if (coalesced > 0) {
     console.info('[self-hosted-sync] inbox snapshots coalesced', {
       workspaceId: binding.workspaceId,
@@ -1400,6 +1662,32 @@ function isCoalescibleSnapshot(event: SyncEvent): boolean {
   )
 }
 
+async function deferredSnapshotIsStale(binding: Binding, event: SyncEvent, errorCode: string | null) {
+  const revision = event.metadata.revision
+  if (binding.workspaceType !== 'library' || errorCode !== NOTE_REVISION_CONFLICT
+    || !isCoalescibleSnapshot(event) || typeof revision !== 'string') return false
+  // A local resolution installs its accepted snapshot before releasing the
+  // command. Replaying an older held snapshot must leave that write intact.
+  const rows = await (await getDb()).select<Array<{ found: number }>>(
+    `select 1 as found from self_hosted_revisions where workspace_id = $1 and object_id = $2
+       and cast(revision as integer) > cast($3 as integer)
+       and cast(sequence as integer) >= cast($4 as integer) limit 1`,
+    [binding.workspaceId, event.objectId, revision, event.sequence],
+  )
+  return rows.length > 0
+}
+
+function assertNoIsolatedNoteConflict(binding: Binding, objectId: string | null) {
+  if (objectId && binding.isolatedNoteConflicts?.has(objectId)) throw new PendingNoteConflict()
+}
+
+function assertNoIsolatedNoteConflictAtPath(binding: Binding, pathCasefold: string, overlapsDescendants = false) {
+  for (const path of binding.isolatedNoteConflicts?.values() ?? []) {
+    if (path === pathCasefold || pathCasefold.startsWith(`${path}/`)
+      || (overlapsDescendants && path.startsWith(`${pathCasefold}/`))) throw new PendingNoteConflict()
+  }
+}
+
 async function refreshBindingStores(binding: Binding) {
   if (binding.workspaceType === 'library') {
     await refreshLibraryFileTree(binding)
@@ -1417,10 +1705,11 @@ async function refreshBindingStores(binding: Binding) {
     const chatState = useChatStore.getState()
     const currentConversationId = chatState.currentConversationId
     await useTagStore.getState().fetchTags()
+    const mobile = (await import('@/lib/check')).isMobileDevice()
     await Promise.all([
-      markState.fetchAllMarks(),
+      mobile ? undefined : markState.fetchAllMarks(),
       markState.trashState ? markState.fetchAllTrashMarks()
-        : (await import('@/lib/check')).isMobileDevice() ? markState.fetchMarkPreviews(true) : markState.fetchMarks(),
+        : markState.fetchMarks(),
       useCanvasStore.getState().loadProjects(),
       chatState.initConversations(),
       useMemoriesStore.getState().loadMemories(),
@@ -1451,6 +1740,21 @@ async function refreshLibraryFileTree(binding: Binding) {
       error,
     })
   }
+}
+
+async function selfHostedSnapshotMatchesMappedNotePath(binding: Binding, event: SyncEvent) {
+  if (!event.objectId || !event.ciphertext || !event.keyVersion) return false
+  const [mapping] = await (await getDb()).select<Array<{ relativePath: string | null }>>(
+    `select relative_path as relativePath from self_hosted_object_mappings
+     where workspace_id = $1 and object_id = $2 and kind = 'note' and deleted_at is null`,
+    [binding.workspaceId, event.objectId],
+  )
+  if (!mapping?.relativePath) return false
+  const key = await loadWorkspaceKey(binding.workspaceId, event.keyVersion)
+  const payload = await decryptPackedJson<Record<string, unknown>>(
+    key, event.ciphertext, objectAssociatedData(binding.workspaceId, event.objectId, 'note'),
+  )
+  return payload.domain === 'file' && payload.relativePath === mapping.relativePath
 }
 
 async function applyRemoteEvent(binding: Binding, event: SyncEvent, beforeStructuredApply?: (payload: Record<string, unknown>) => Promise<void>) {
@@ -1519,9 +1823,14 @@ async function applyRemoteEventRaw(binding: Binding, event: SyncEvent, beforeStr
   if (!event.ciphertext || !event.keyVersion) throw new Error('remote_ciphertext_missing')
   const kind = String(event.metadata.kind ?? 'note')
   const key = await loadWorkspaceKey(binding.workspaceId, event.keyVersion)
-  const payload = await decryptPackedJson<Record<string, unknown>>(
+  let payload = await decryptPackedJson<Record<string, unknown>>(
     key, event.ciphertext, objectAssociatedData(binding.workspaceId, event.objectId, kind),
   )
+  if (payload.domain === 'setting') {
+    const profile = await getProfile(binding.profileId)
+    if (!profile) throw new Error('SELF_HOSTED_PREVIEW_CONNECTION_REQUIRED')
+    if (isOfficialSyncOrigin(profile.serverUrl)) payload = sanitizeOfficialSettingsPayload(payload)
+  }
   if (!beforeStructuredApply) await assertPersonalRemoteApplyAllowed(binding, event, payload)
   if (binding.workspaceType === 'account-data' && payload.domain === 'message') {
     const references = payload.references
@@ -1555,6 +1864,7 @@ async function applyRemoteEventRaw(binding: Binding, event: SyncEvent, beforeStr
   }
   if (binding.workspaceType === 'library' && payload.domain === 'canvas') return
   if (binding.workspaceType === 'library' && typeof payload.relativePath === 'string') {
+    if (payload.domain !== 'folder' && isBM25CacheFile(payload.relativePath)) return
     await assertNoPendingPathMove(binding, payload.relativePath)
   }
   if (payload.domain === 'file' && binding.localRoot) {
@@ -1636,9 +1946,11 @@ async function resolveRemoteDeleteTarget(binding: Binding, event: SyncEvent) {
   const domain = String(payload.domain ?? '')
   const localKey = String(payload.relativePath ?? payload.localKey ?? '')
   if (!domain || !localKey) return event.objectId!
+  if (domain !== 'folder' && isBM25CacheFile(localKey)) return event.objectId!
   const portable = ['file', 'asset', 'folder'].includes(domain)
     ? await invoke<PortableMappingPath>('self_hosted_portable_path', { relativePath: localKey })
     : null
+  if (portable) assertNoIsolatedNoteConflictAtPath(binding, portable.caseFolded, true)
   const normalizedLocalKey = portable?.normalized ?? localKey
   const localIdentity = `${domain}:${normalizedLocalKey}`
   const existing = await database.select<Array<{ objectId: string }>>(
@@ -1668,6 +1980,101 @@ interface PortableMappingPath {
   caseFolded: string
 }
 
+async function moveMappedRemoteFile(
+  binding: Binding,
+  objectId: string,
+  kind: 'note' | 'asset',
+  target: PortableMappingPath,
+) {
+  const localRoot = binding.localRoot
+  if (!localRoot) return false
+  const database = await getDb()
+  const [mapping] = await database.select<Array<{ relativePath: string | null; pathCasefold: string | null }>>(
+    `select relative_path as relativePath, path_casefold as pathCasefold from self_hosted_object_mappings
+     where workspace_id = $1 and object_id = $2 and kind = $3 and deleted_at is null`,
+    [binding.workspaceId, objectId, kind],
+  )
+  const source = mapping?.relativePath
+  if (!source || source === target.normalized || isBM25CacheFile(source)) return false
+  await assertNoPendingPathMove(binding, source)
+  await assertNoPendingPathMove(binding, target.normalized)
+  assertNoIsolatedNoteConflictAtPath(binding, mapping?.pathCasefold ?? source.toLowerCase())
+  assertNoIsolatedNoteConflictAtPath(binding, target.caseFolded, true)
+  const paths = [source, target.normalized]
+  const replayingMove = (await readReceivedPathMoves(binding.workspaceId)).some(move => (
+    move.objectId === objectId && move.source === source && move.target === target.normalized
+  ))
+  const { default: useArticleStore } = await import('@/stores/article')
+  const isCurrentWorkspace = workspaceRootsReferToSameLocation(localRoot, await getCurrentWorkspaceRoot())
+  const unlock = lockEditorPathsForMutation(paths, localRoot)
+  if (!unlock) throw new PendingLocalChange()
+  let moved = false
+  try {
+    if (isCurrentWorkspace && !await prepareActiveEditorPathMutationDurably(
+      useArticleStore.getState().activeFilePath, paths, localRoot,
+    )) throw new PendingLocalChange()
+
+    const move = async (hasQueuedSave: () => boolean) => {
+      // A different identity at the destination or an unsent path mutation
+      // must be resolved before this object can take over the destination.
+      const [pending] = await database.select<Array<{ present: number }>>(
+        `select 1 as present where exists (
+           select 1 from self_hosted_object_mappings where workspace_id = $1
+             and object_id <> $2 and path_casefold = $3 and deleted_at is null
+         ) or ($6 = 0 and exists (
+           select 1 from self_hosted_local_changes where workspace_id = $1
+             and domain in ('file', 'asset', 'folder') and local_key in ($4, $5)
+             and state in ('pending', 'queued')
+         ))`,
+        [binding.workspaceId, objectId, target.caseFolded, source, target.normalized, replayingMove ? 1 : 0],
+      )
+      if (pending || hasQueuedSave()) return false
+      await assertNoPendingPathMove(binding, source)
+      await assertNoPendingPathMove(binding, target.normalized)
+      if (hasQueuedSave()) return false
+      moved = await invoke<boolean>('self_hosted_move_path', {
+        workspaceId: binding.workspaceId,
+        workspaceRoot: localRoot,
+        sourceRelativePath: source,
+        targetRelativePath: target.normalized,
+        remoteObjectId: objectId,
+      }).catch(error => {
+        if (error === 'remote_path_move_local_activity') throw new PendingLocalChange()
+        throw error
+      })
+      if (moved) {
+        markEditorPathMutation(source, localRoot)
+        markEditorPathMutation(target.normalized, localRoot)
+      }
+      return true
+    }
+
+    const accepted = await runEditorPathWriteTransaction(source, async ({ hasQueuedSave }) => (
+      editorPathsCouldReferToSameFile(source, target.normalized, localRoot)
+        ? move(hasQueuedSave)
+        : runEditorPathWriteTransaction(
+          target.normalized, targetState => move(() => hasQueuedSave() || targetState.hasQueuedSave()), localRoot,
+        )
+    ), localRoot)
+    if (!accepted) throw new PendingLocalChange()
+  } finally {
+    unlock()
+  }
+  if (moved && isCurrentWorkspace) {
+    await useArticleStore.getState().syncOpenTabsForPathChange(source, target.normalized, false)
+    emitter.emit('editor-file-path-changed', { oldPath: source, newPath: target.normalized })
+  }
+  return true
+}
+
+async function clearReceivedMoveJournal(workspaceId: string, objectId: string) {
+  await (await getDb()).execute(
+    `delete from self_hosted_file_journal where workspace_id = $1 and object_id = $2
+       and operation = 'received-move' and state in ('committed', 'rolled-back')`,
+    [workspaceId, objectId],
+  )
+}
+
 async function convergeRemotePortableMapping(
   binding: Binding,
   event: SyncEvent,
@@ -1675,6 +2082,7 @@ async function convergeRemotePortableMapping(
   domain: 'file' | 'asset' | 'folder',
   portable: PortableMappingPath,
 ) {
+  assertNoIsolatedNoteConflictAtPath(binding, portable.caseFolded, kind !== 'folder')
   const database = await getDb()
   const localIdentity = `${domain}:${portable.normalized}`
   const [incomingRows, conflictingRows] = await Promise.all([
@@ -1808,8 +2216,10 @@ async function convergeRemotePortableMapping(
 async function applyRemoteAsset(binding: Binding, event: SyncEvent, payload: Record<string, unknown>) {
   const relativePath = String(payload.relativePath ?? '')
   const blobId = String(payload.blobId ?? '')
-  if (!relativePath || !blobId) throw new Error('remote_asset_invalid')
+  const objectId = event.objectId
+  if (!objectId || !relativePath || !blobId) throw new Error('remote_asset_invalid')
   const portable = await invoke<PortableMappingPath>('self_hosted_portable_path', { relativePath })
+  assertNoIsolatedNoteConflictAtPath(binding, portable.caseFolded, true)
   const downloaded = await downloadAsset({
     profileId: binding.profileId,
     workspaceId: binding.workspaceId,
@@ -1818,29 +2228,31 @@ async function applyRemoteAsset(binding: Binding, event: SyncEvent, payload: Rec
     keyVersion: event.keyVersion ?? 1,
     associatedData: typeof payload.associatedData === 'string' ? payload.associatedData : undefined,
   })
-  await assertNoPendingPathMove(binding, relativePath)
-  await convergeRemotePortableMapping(binding, event, 'asset', 'asset', portable)
-  const database = await getDb()
-  const mappings = await database.select<Array<{ contentHash: string | null }>>(
-    `select content_hash as contentHash from self_hosted_object_mappings
-     where workspace_id = $1 and object_id = $2 limit 1`,
-    [binding.workspaceId, event.objectId]
-  )
-  const absolutePath = await join(binding.localRoot!, portable.normalized)
-  if (await exists(absolutePath) && mappings[0]?.contentHash) {
-    const current = await readFile(absolutePath)
-    if (await hashBytes(current) !== mappings[0].contentHash) {
-      const conflictPath = conflictCopyPath(portable.normalized)
-      await writeBytesJournaled(binding, event.objectId!, conflictPath, current)
-      await database.execute(
-        `insert into self_hosted_conflicts(
-           id, workspace_id, object_id, conflict_type, local_copy_path, state, created_at
-         ) values ($1, $2, $3, 'snapshot-diverged', $4, 'unresolved', $5)`,
-        [crypto.randomUUID(), binding.workspaceId, event.objectId, conflictPath, Date.now()]
-      )
-    }
+  if (typeof payload.plaintextHash === 'string' && downloaded.hash !== payload.plaintextHash) {
+    throw new Error('blob_plaintext_hash_mismatch')
   }
-  await writeBytesJournaled(binding, event.objectId!, portable.normalized, downloaded.bytes)
+  const pathChanged = await moveMappedRemoteFile(binding, objectId, 'asset', portable)
+  await assertNoPendingPathMove(binding, portable.normalized)
+  const database = await getDb()
+  const [baseline] = await database.select<Array<{ contentHash: string | null; writable: number }>>(
+    `select m.content_hash as contentHash, b.access_mode = 'read-write' as writable
+     from self_hosted_workspace_bindings b
+     left join self_hosted_object_mappings m on m.workspace_id = b.workspace_id
+       and m.object_id = $2 and (m.path_casefold = $3 or $4 = 1) and m.deleted_at is null
+     where b.workspace_id = $1 limit 1`,
+    [binding.workspaceId, objectId, portable.caseFolded, pathChanged ? 1 : 0]
+  )
+  const current = await readLibraryAsset(binding.localRoot!, portable.normalized)
+  if (current?.hash !== downloaded.hash) {
+    if (current && current.hash !== baseline?.contentHash) {
+      // A missing accepted hash is also a conflict when the two files differ.
+      const conflictPath = await preserveLocalAsset(binding, objectId, portable.normalized, current, downloaded.hash)
+      if (baseline?.writable) await enqueueAssetSnapshot(conflictPath, 'upsert', binding.workspaceId)
+    }
+    // Keep the canonical path for references to the incoming attachment.
+    await writeBytesJournaled(binding, objectId, portable.normalized, downloaded, current?.hash ?? null)
+  }
+  await convergeRemotePortableMapping(binding, event, 'asset', 'asset', portable)
   await database.execute(
     `insert into self_hosted_object_mappings(
        workspace_id, object_id, kind, local_identity, relative_path, path_casefold,
@@ -1852,10 +2264,73 @@ async function applyRemoteAsset(binding: Binding, event: SyncEvent, payload: Rec
        content_hash = excluded.content_hash, blob_refs = excluded.blob_refs,
        deleted_at = null, updated_at = excluded.updated_at`,
     [
-      binding.workspaceId, event.objectId, `asset:${portable.normalized}`, portable.normalized,
+      binding.workspaceId, objectId, `asset:${portable.normalized}`, portable.normalized,
       portable.caseFolded, downloaded.hash, JSON.stringify([blobId]), Date.now(),
     ]
   )
+  await clearReceivedMoveJournal(binding.workspaceId, objectId)
+}
+
+interface BinarySnapshot {
+  bytes: Uint8Array
+  hash: string
+}
+
+async function readLibraryAsset(localRoot: string, relativePath: string): Promise<BinarySnapshot | null> {
+  let absolutePath = localRoot
+  const segments = relativePath.split('/')
+  for (const [index, segment] of segments.entries()) {
+    absolutePath = await join(absolutePath, segment)
+    if (!await exists(absolutePath)) return null
+    const info = await lstat(absolutePath)
+    if (info.isSymlink || (index + 1 === segments.length ? !info.isFile : !info.isDirectory)) {
+      throw new Error('remote_asset_path_unavailable')
+    }
+  }
+  const bytes = await readFile(absolutePath)
+  return { bytes, hash: await hashBytes(bytes) }
+}
+
+async function preserveLocalAsset(
+  binding: Binding,
+  objectId: string,
+  relativePath: string,
+  local: BinarySnapshot,
+  remoteHash: string,
+) {
+  const encoder = new TextEncoder()
+  const identity = await hashBytes(encoder.encode(JSON.stringify([
+    binding.workspaceId, objectId, relativePath, local.hash, remoteHash,
+  ])))
+  const parentEnd = relativePath.lastIndexOf('/') + 1
+  const extensionStart = relativePath.lastIndexOf('.')
+  const parent = relativePath.slice(0, parentEnd)
+  const stem = relativePath.slice(parentEnd, extensionStart > parentEnd ? extensionStart : undefined)
+  const extension = extensionStart > parentEnd ? relativePath.slice(extensionStart) : ''
+  const shortExtension = encoder.encode(extension).byteLength <= 100 ? extension : ''
+  let conflictPath: string
+  for (let attempt = 0; ; attempt++) {
+    const suffix = `.conflict-${identity.slice(0, 20)}${attempt ? `-${attempt}` : ''}`
+    const filename = `${stem}${suffix}${extension}`
+    // Keep room for the journal's temporary filename on filesystems with a 255-byte limit.
+    conflictPath = parent + (encoder.encode(filename).byteLength > 190
+      ? `attachment${suffix}${shortExtension}`
+      : filename)
+    const absolutePath = await join(binding.localRoot!, conflictPath)
+    if (!await exists(absolutePath)) {
+      await writeBytesJournaled(binding, objectId, conflictPath, local, null)
+      break
+    }
+    const existing = await lstat(absolutePath)
+    if (existing.isFile && !existing.isSymlink && await hashBytes(await readFile(absolutePath)) === local.hash) break
+  }
+  await (await getDb()).execute(
+    `insert into self_hosted_conflicts(id, workspace_id, object_id, conflict_type, local_copy_path, state, created_at)
+     values ($1, $2, $3, 'snapshot-diverged', $4, 'unresolved', $5)
+     on conflict(id) do update set local_copy_path = excluded.local_copy_path`,
+    [`asset-conflict:${identity}`, binding.workspaceId, objectId, conflictPath, Date.now()]
+  )
+  return conflictPath
 }
 
 async function applyRemoteFolder(binding: Binding, event: SyncEvent, payload: Record<string, unknown>) {
@@ -1864,26 +2339,76 @@ async function applyRemoteFolder(binding: Binding, event: SyncEvent, payload: Re
   const portable = await invoke<{ normalized: string; caseFolded: string }>(
     'self_hosted_portable_path', { relativePath },
   )
+  assertNoIsolatedNoteConflictAtPath(binding, portable.caseFolded)
+  const database = await getDb()
+  const [previous] = await database.select<Array<{ path: string; caseFolded: string | null }>>(
+    `select relative_path as path, path_casefold as caseFolded from self_hosted_object_mappings
+     where workspace_id = $1 and object_id = $2 and kind = 'folder'
+       and relative_path is not null and deleted_at is null`, [binding.workspaceId, event.objectId],
+  )
+  const source = previous?.path !== portable.normalized ? previous?.path : null
+  const sourceCaseFolded = previous?.caseFolded ?? source?.toLowerCase()
+  if (source && sourceCaseFolded) {
+    await assertNoPendingPathMove(binding, source)
+    assertNoIsolatedNoteConflictAtPath(binding, sourceCaseFolded, true)
+    // Save the old path before remapping. A crash or a partial batch can
+    // leave children to be moved by later inbox events.
+    await database.execute(
+      `insert into self_hosted_received_folder_moves(workspace_id, source_path, target_path) values($1,$2,$3)
+       on conflict(workspace_id, source_path) do update set target_path=excluded.target_path`,
+      [binding.workspaceId, source, portable.normalized],
+    )
+  }
   await invoke('self_hosted_create_directory', {
     workspaceId: binding.workspaceId,
     objectId: event.objectId,
     workspaceRoot: binding.localRoot,
     relativePath: portable.normalized,
+    previousRelativePath: sourceCaseFolded === portable.caseFolded ? source : null,
   })
   await convergeRemotePortableMapping(binding, event, 'folder', 'folder', portable)
-  const database = await getDb()
-  await database.execute(
-    `insert into self_hosted_object_mappings(
-       workspace_id, object_id, kind, local_identity, relative_path, path_casefold, updated_at
-     ) values ($1, $2, 'folder', $3, $4, $5, $6)
-     on conflict(workspace_id, object_id) do update set kind = excluded.kind,
-       local_identity = excluded.local_identity, relative_path = excluded.relative_path,
-       path_casefold = excluded.path_casefold, deleted_at = null, updated_at = excluded.updated_at`,
-    [
-      binding.workspaceId, event.objectId, `folder:${portable.normalized}`,
-      portable.normalized, portable.caseFolded, Date.now(),
-    ]
-  )
+}
+
+async function cleanupMovedFolders(binding: Binding) {
+  if (binding.workspaceType !== 'library' || !binding.localRoot) return
+  await withSelfHostedPrepareLock(binding.workspaceId, async () => {
+    const database = await getDb()
+    for (const { source, target, mappedDescendant } of await readReceivedFolderMoves(binding.workspaceId)) {
+      if (mappedDescendant) continue
+      try {
+        await assertNoPendingPathMove(binding, source)
+        assertNoIsolatedNoteConflictAtPath(binding, source.toLowerCase(), true)
+        const [held] = await database.select<Array<{ present: number }>>(
+          `select 1 as present from self_hosted_local_changes where workspace_id=$1 and state in ('pending','queued')
+           and domain in ('file','asset','folder') and (local_key=$2 or substr(local_key,1,length($2)+1)=$2||'/') limit 1`,
+          [binding.workspaceId, source],
+        )
+        if (held) continue
+        // If the move has not advanced its mapping, or a later remote event
+        // already owns the old name, leave that directory in place.
+        const [active] = await database.select<Array<{ present: number }>>(
+          `select 1 as present from self_hosted_object_mappings where workspace_id=$1 and deleted_at is null
+           and relative_path=$2 limit 1`, [binding.workspaceId, source],
+        )
+        if (!active) {
+          await invoke('self_hosted_delete_directory', {
+            workspaceId: binding.workspaceId, workspaceRoot: binding.localRoot, relativePath: source,
+            preserveRelativePath: target,
+          })
+        }
+        await database.execute(
+          'delete from self_hosted_received_folder_moves where workspace_id=$1 and source_path=$2',
+          [binding.workspaceId, source],
+        )
+      } catch (error) {
+        // Keep unresolved directories discoverable, but only upload actual
+        // local content at the former path, not its empty shell.
+        if (error instanceof PendingPathMove || error instanceof PendingNoteConflict
+          || error === 'Remote directory removal conflicts with local contents') continue
+        console.warn('[self-hosted-sync] Unable to clean up old folder after move', { workspaceId: binding.workspaceId, source, error })
+      }
+    }
+  })
 }
 
 async function hasUnsentPortableUpsert(
@@ -1903,18 +2428,22 @@ async function hasUnsentPortableUpsert(
 }
 
 async function applyRemoteDelete(binding: Binding, objectId: string) {
+  assertNoIsolatedNoteConflict(binding, objectId)
   const database = await getDb()
   const mappings = await database.select<Array<{
     relativePath: string | null
+    pathCasefold: string | null
     contentHash: string | null
     kind: string
   }>>(
-    `select relative_path as relativePath, content_hash as contentHash, kind
+    `select relative_path as relativePath, path_casefold as pathCasefold, content_hash as contentHash, kind
      from self_hosted_object_mappings where workspace_id = $1 and object_id = $2 limit 1`,
     [binding.workspaceId, objectId]
   )
   const mapping = mappings[0]
   if (mapping?.relativePath && binding.localRoot) {
+    if (mapping.kind !== 'folder' && isBM25CacheFile(mapping.relativePath)) return
+    assertNoIsolatedNoteConflictAtPath(binding, mapping.pathCasefold ?? mapping.relativePath.toLowerCase(), true)
     await assertNoPendingPathMove(binding, mapping.relativePath)
     const absolutePath = await join(binding.localRoot, mapping.relativePath)
     const pathExists = await exists(absolutePath)
@@ -2005,8 +2534,8 @@ async function preserveRemoteDeleteLocalFile(
 async function cleanupDeletedFolders(binding: Binding) {
   if (!binding.localRoot) return
   const database = await getDb()
-  const folders = await database.select<Array<{ objectId: string; relativePath: string }>>(
-    `select object_id as objectId, relative_path as relativePath
+  const folders = await database.select<Array<{ objectId: string; relativePath: string; pathCasefold: string | null }>>(
+    `select object_id as objectId, relative_path as relativePath, path_casefold as pathCasefold
      from self_hosted_object_mappings where workspace_id = $1 and kind = 'folder'
        and deleted_at is not null and relative_path is not null
      order by length(relative_path) desc`,
@@ -2015,6 +2544,7 @@ async function cleanupDeletedFolders(binding: Binding) {
   const { default: useArticleStore } = await import('@/stores/article')
   for (const folder of folders) {
     try {
+      assertNoIsolatedNoteConflictAtPath(binding, folder.pathCasefold ?? folder.relativePath.toLowerCase(), true)
       await assertNoPendingPathMove(binding, folder.relativePath)
       const articleState = useArticleStore.getState()
       if (!await prepareActiveEditorPathMutationDurably(
@@ -2031,7 +2561,7 @@ async function cleanupDeletedFolders(binding: Binding) {
         relativePath: folder.relativePath,
       })
     } catch (error) {
-      if (error instanceof PendingPathMove) continue
+      if (error instanceof PendingPathMove || error instanceof PendingNoteConflict) continue
       const existing = await database.select<Array<{ id: string }>>(
         `select id from self_hosted_conflicts where workspace_id = $1 and object_id = $2
            and conflict_type = 'remote-delete-local-edit' and state = 'unresolved' limit 1`,
@@ -2062,6 +2592,8 @@ async function applyRemoteFile(binding: Binding, event: SyncEvent, payload: Reco
   }) : null
   const content = downloaded ? new TextDecoder().decode(downloaded.bytes) : String(payload.content ?? '')
   const portable = await invoke<PortableMappingPath>('self_hosted_portable_path', { relativePath })
+  const objectId = event.objectId!
+  await moveMappedRemoteFile(binding, objectId, 'note', portable)
   const database = await getDb()
   const previousMappings = await database.select<Array<{ deletedAt: number | null }>>(
     `select deleted_at as deletedAt from self_hosted_object_mappings
@@ -2179,6 +2711,7 @@ async function applyRemoteFile(binding: Binding, event: SyncEvent, payload: Reco
     // accepted by the server. Updating it early would hide a later conflict.
     await enqueueFileSnapshot(portable.normalized, 'upsert', binding.workspaceId)
   }
+  await clearReceivedMoveJournal(binding.workspaceId, objectId)
 }
 
 async function preserveBootstrapPendingPersonalChanges(
@@ -2274,6 +2807,7 @@ async function bootstrapBinding(
       return (priority[left.kind] ?? 2) - (priority[right.kind] ?? 2)
     })
     let skippedObjects = 0
+    let pendingNoteConflict: PendingNoteConflict | undefined
     const appliedObjectIds: string[] = []
     for (const [index, object] of objects.entries()) {
       onProgress?.({ path: object.objectId, current: index, total: objects.length })
@@ -2295,9 +2829,14 @@ async function bootstrapBinding(
         createdAt: new Date().toISOString(),
       }
       try {
+        assertNoIsolatedNoteConflict(binding, event.objectId)
         await applyRemoteEvent(binding, event, payload => preserveBootstrapPendingPersonalChanges(binding, event, session, payload))
       } catch (error) {
         if (error instanceof PendingPathMove) throw error
+        if (error instanceof PendingNoteConflict) {
+          pendingNoteConflict = error
+          continue
+        }
         if (error instanceof PendingLocalChange) errors.add(error.message)
         skippedObjects += 1
         try {
@@ -2355,6 +2894,7 @@ async function bootstrapBinding(
       )
     }
     if (skippedObjects > 0) throw new Error(`bootstrap_apply_incomplete:${skippedObjects}/${objects.length}`)
+    if (pendingNoteConflict) throw pendingNoteConflict
     // Complete only after every enabled object has been materialized. Resolve
     // stale failures for removed or intentionally paused objects as well.
     await (await getDb()).execute(
@@ -2374,6 +2914,7 @@ async function bootstrapBinding(
       new Set(objects.map(object => object.objectId)),
     )
     await cleanupDeletedFolders(binding)
+    await cleanupMovedFolders(binding)
     await (await getDb()).execute(
       `update self_hosted_inbox set state = 'applied', applied_at = $1, error_code = null
        where workspace_id = $2 and state in ('pending', 'failed')
@@ -2679,15 +3220,25 @@ async function deleteRemoteEditorFile(
   if (!accepted) throw new Error('remote_delete_local_activity')
 }
 
-async function writeBytesJournaled(binding: Binding, objectId: string, relativePath: string, content: Uint8Array) {
+async function writeBytesJournaled(
+  binding: Binding,
+  objectId: string,
+  relativePath: string,
+  snapshot: BinarySnapshot,
+  targetHash: string | null,
+) {
   await assertNoPendingPathMove(binding, relativePath)
   await invoke('self_hosted_atomic_write', {
     workspaceId: binding.workspaceId,
     objectId,
     workspaceRoot: binding.localRoot,
     relativePath,
-    contents: bytesToBase64Url(content),
-    expectedHash: await hashBytes(content),
+    contents: bytesToBase64Url(snapshot.bytes),
+    expectedHash: snapshot.hash,
+    targetSnapshot: { hash: targetHash },
+  }).catch(error => {
+    if (error === 'remote_asset_local_activity') throw new PendingLocalChange()
+    throw error
   })
 }
 
@@ -2957,6 +3508,12 @@ function mergeTextSnapshots(base: string, local: string, remote: string) {
 
 const runtimeGlobal = globalThis as typeof globalThis & {
   __noteGenSelfHostedSyncRuntime?: SelfHostedSyncRuntime
+}
+
+// Fast Refresh can leave older Wiki listeners using the same live engine.
+// That engine can still confirm received files, but cannot report transfer activity.
+if (process.env.NODE_ENV === 'development' && runtimeGlobal.__noteGenSelfHostedSyncRuntime) {
+  runtimeGlobal.__noteGenSelfHostedSyncRuntime.getLibraryActivity ??= () => undefined
 }
 
 export function getSelfHostedSyncRuntime() {

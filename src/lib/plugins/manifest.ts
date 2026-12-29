@@ -1,8 +1,8 @@
+import { hostApiVersion } from './capabilities'
 import { getCodeBlockRenderers } from './code-block-contract'
 import { validatePluginResources } from '@notegen/plugin-api'
 import { z } from 'zod/v3'
 import {
-  PLUGIN_API_VERSION,
   isValidPluginMenuCondition,
   PluginError,
   type PluginManifestV1,
@@ -145,7 +145,7 @@ const menuSchema = z.object({
 const viewSchema = z.object({
   id: namespacedIdSchema,
   title: localizedTextSchema,
-  location: z.enum(['left-sidebar', 'right-sidebar', 'editor-tab', 'settings', 'title-bar-left', 'title-bar-center', 'title-bar-right', 'new-tab', 'document-top', 'document-bottom', 'file-panel', 'file-selection-panel', 'editor-toolbar', 'chat-input', 'chat-message-actions', 'record-list', 'record-detail', 'status-bar-panel', 'editor/selection-panel', 'editor-inline']),
+  location: z.enum(['left-sidebar', 'editor-tab', 'settings', 'title-bar-left', 'title-bar-center', 'title-bar-right', 'new-tab', 'document-top', 'document-bottom', 'file-panel', 'file-selection-panel', 'editor-toolbar', 'chat-input', 'chat-message-actions', 'record-list', 'record-detail', 'status-bar-panel', 'editor/selection-panel', 'editor-inline']),
   icon: z.string().min(1).max(80).optional(),
   order: z.number().int().min(-10000).max(10000).optional(),
 }).strict()
@@ -170,6 +170,13 @@ const manifestSchema = z.object({
   permissions: z.object({
     'records.read': permissionDeclarationSchema.optional(),
     'records.write': permissionDeclarationSchema.optional(),
+    'credentials.use': permissionDeclarationSchema.extend({
+      description: localizedTextSchema,
+      aliases: z.array(z.string().regex(/^[\w.-]{1,64}$/)).min(1).max(12).refine(items => new Set(items).size === items.length),
+    }).optional(),
+    'chat.message.read': permissionDeclarationSchema.optional(),
+    'tasks.schedule': permissionDeclarationSchema.optional(),
+    'chat.context.provide': permissionDeclarationSchema.optional(),
     'chat.read': permissionDeclarationSchema.optional(),
     'chat.write': permissionDeclarationSchema.optional(),
     'ai.generate': permissionDeclarationSchema.optional(),
@@ -303,9 +310,17 @@ function isNamespaced(value: string, pluginId: string): boolean {
 }
 
 function validatePermissionScopes(manifest: PluginManifestV1): void {
+  if (['credentials.use', 'tasks.schedule', 'chat.context.provide', 'chat.message.read'].some(key => key in manifest.permissions)
+    && satisfiesSemverRange('0.1.12', manifest.apiVersion)) {
+    throw new PluginError('InvalidManifest', 'Plugin service permissions require protocol ^0.1.13 or later')
+  }
   const allowedScopes: Partial<Record<PluginPermissionName | 'terminal.open', readonly string[]>> = {
     'records.read': ['application'],
     'records.write': ['application'],
+    'credentials.use': ['application'],
+    'chat.message.read': ['application'],
+    'tasks.schedule': ['application'],
+    'chat.context.provide': ['application'],
     'chat.read': ['application'],
     'chat.write': ['application'],
     'ai.generate': ['application'],
@@ -456,6 +471,7 @@ function validateLocalization(manifest: PluginManifestV1): void {
     ]),
     ...(manifest.contributes.views ?? []).map((item) => item.title),
     ...getCodeBlockRenderers(manifest.resources).map(renderer => renderer.name),
+    manifest.resources?.codeLineDecorations?.[0]?.name,
   ].filter((value): value is string => typeof value === 'string')
 
   for (const text of texts) {
@@ -476,7 +492,19 @@ export function parsePluginManifest(value: unknown): PluginManifestV1 {
   }
 
   const manifest = result.data as PluginManifestV1
-  if (!manifest.entry && (!manifest.resources || !Object.values(manifest.resources).some(items => items.length) || manifest.activationEvents.length || Object.values(manifest.contributes).some(items => items.length) || Object.keys(manifest.permissions).some(key => key !== 'attachments.read') || (!manifest.resources.documentPreviews?.length && Object.keys(manifest.permissions).length))) {
+  const decoration = manifest.resources?.codeLineDecorations?.[0]
+  if (decoration) {
+    const setting = manifest.contributes.settings?.[0]
+    if (manifest.entry || manifest.platforms.length !== 1 || manifest.platforms[0] !== 'desktop'
+      || Object.keys(manifest.permissions).length || Object.keys(manifest.resources ?? {}).length !== 1
+      || manifest.contributes.settings?.length !== 1 || setting?.type !== 'select'
+      || setting.options.length !== decoration.styles.length
+      || decoration.styles.some((style, i) => setting.options[i].value !== style.id)) {
+      throw new PluginError('InvalidManifest', 'Line decorations require one matching select setting in a desktop resource package')
+    }
+  }
+  const runtime = Object.entries(manifest.contributes).some(([key, items]) => !(decoration && key === 'settings') && items.length)
+  if (!manifest.entry && (!manifest.resources || !Object.values(manifest.resources).some(items => items.length) || manifest.activationEvents.length || runtime || Object.keys(manifest.permissions).some(key => key !== 'attachments.read') || (!manifest.resources.documentPreviews?.length && Object.keys(manifest.permissions).length))) {
     throw new PluginError('InvalidManifest', 'A resource package must declare resources without runtime contributions')
   }
   if (manifest.resources?.documentPreviews?.length && !manifest.permissions['attachments.read']) throw new PluginError('InvalidManifest', 'Previews require attachments.read')
@@ -504,7 +532,7 @@ export function assertPluginCompatibility(
   if (compareSemver(options.appVersion, manifest.minAppVersion) < 0) {
     throw new PluginError('Incompatible', `Plugin requires NoteGen ${manifest.minAppVersion} or newer`)
   }
-  if (!satisfiesSemverRange(options.apiVersion ?? PLUGIN_API_VERSION, manifest.apiVersion)) {
+  if (!satisfiesSemverRange(options.apiVersion ?? hostApiVersion, manifest.apiVersion)) {
     throw new PluginError('Incompatible', `Plugin API ${manifest.apiVersion} is not supported`)
   }
 }
@@ -530,6 +558,7 @@ export function getManifestTranslationKeys(manifest: PluginManifestV1): string[]
     }
   }
   getCodeBlockRenderers(manifest.resources).forEach(renderer => add(renderer.name))
+  add(manifest.resources?.codeLineDecorations?.[0]?.name)
   return [...keys]
 }
 

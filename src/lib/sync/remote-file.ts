@@ -196,6 +196,13 @@ const platformSwitchErrorKeys: Record<string, string> = {
   SYNC_SWITCH_CANCELLED: 'cancelledError',
   SELF_HOSTED_PREVIEW_CONNECTION_REQUIRED: 'nativeConnectionRequired',
   SELF_HOSTED_PREVIEW_INSTANCE_CHANGED: 'nativeInstanceChanged',
+  SELF_HOSTED_WORKSPACE_PROFILE_MISMATCH: 'nativeWorkspaceProfileMismatch',
+  SELF_HOSTED_RATE_LIMITED: 'nativeRateLimited',
+  SELF_HOSTED_SERVER_MAINTENANCE: 'nativeMaintenance',
+  SELF_HOSTED_ACCOUNT_QUOTA: 'nativeAccountQuota',
+  SELF_HOSTED_SERVER_QUOTA: 'nativeServerQuota',
+  SELF_HOSTED_ATTACHMENT_TOO_LARGE: 'nativeAttachmentTooLarge',
+  SELF_HOSTED_SYNC_EPOCH_REVIEW_REQUIRED: 'nativeEpochReviewRequired',
   SELF_HOSTED_PREVIEW_LIBRARY_REQUIRED: 'nativeLibraryRequired',
   SELF_HOSTED_PREVIEW_KEY_REQUIRED: 'nativeKeyRequired',
   SELF_HOSTED_PREVIEW_DECRYPTION_FAILED: 'nativeDecryptionFailed',
@@ -224,12 +231,25 @@ const platformSwitchErrorKeys: Record<string, string> = {
 export function formatSyncDataError(message: string, translate: (key: string, values: { path: string }) => string): string {
   message = sanitizeSyncErrorMessage(message)
   if (message.includes('\n')) return message.split('\n').map(line => formatSyncDataError(line, translate)).join('\n')
+  if (message.endsWith('SYNC_DATA_PATH_CONFLICT')) return translate('dataPathConflict', { path: '.data' })
+  if (message.endsWith('SYNC_RESTORE_INCOMPLETE')) return translate('restoreIncomplete', { path: '' })
+  if (message.endsWith('SYNC_RECORDS_MISSING')) return translate('recordsMissing', { path: '' })
+  const conversation = /(?:^|: )(SYNC_CONVERSATION_(?:MISSING|IDENTITY|VERSION|BEHIND)|Invalid remote conversation file): (.+)$/.exec(message)
+  if (conversation) {
+    const key = conversation[1] === 'SYNC_CONVERSATION_MISSING' ? 'conversationFileMissing'
+      : conversation[1] === 'SYNC_CONVERSATION_IDENTITY' ? 'conversationIdMismatch'
+      : conversation[1] === 'SYNC_CONVERSATION_BEHIND' ? 'conversationFileBehind'
+      : conversation[1] === 'SYNC_CONVERSATION_VERSION' ? 'conversationVersionMismatch'
+      : 'conversationFileMismatch'
+    return translate(key, { path: conversation[2] })
+  }
   const switchErrorKey = platformSwitchErrorKeys[message]
   if (switchErrorKey) return translate(switchErrorKey, { path: '' })
   const incompleteBootstrap = /^bootstrap_apply_incomplete:(\d+\/\d+)$/.exec(message)
   if (incompleteBootstrap) return translate('nativeBootstrapIncomplete', { path: incompleteBootstrap[1] })
   if (message.includes('SELF_HOSTED_API_REQUEST_TIMEOUT')) return translate('selfHostedRequestTimeout', { path: '' })
   if (message.includes('SELF_HOSTED_API_REQUEST_CANCELLED')) return translate('selfHostedRequestCancelled', { path: '' })
+  if (message === 'SELF_HOSTED_SESSION_REQUIRED') return translate('selfHostedSessionRequired', { path: '' })
   if (message.includes('self-hosted-secure-storage-unavailable')) return translate('selfHostedSecureStorageUnavailable', { path: '' })
   const selfHostedResponse = /^SELF_HOSTED_API_(INVALID_RESPONSE|AUTH_REQUIRED): ([^\n]+)$/.exec(message)
   if (selfHostedResponse) return translate(selfHostedResponse[1] === 'AUTH_REQUIRED' ? 'selfHostedAuthenticationRequired' : 'selfHostedInvalidResponse', { path: selfHostedResponse[2] })

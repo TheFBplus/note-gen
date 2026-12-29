@@ -1,15 +1,22 @@
-import { retryWorkspacePathMoves } from './workspace-path-moves'
-import { normalizeRemoteVersion } from './remote-content-cache'
+import { getWorkspacePathMoveContext, retryWorkspacePathMoves, runWorkspacePathPullWrite } from './workspace-path-moves'
+import { getRemoteFileMetadata } from './remote-library'
+import { fileSyncProofInvalidated, getFileSyncProof, getFileSyncProofKey, recordFileSyncProof } from './file-sync-proof'
+import { updateTransfer, useSyncActivity } from '@/stores/sync-activity'
+import type { SyncPlatform } from '@/types/sync'
+import { readNoteSnapshot, readVersionedWorkspaceFile } from './guarded-workspace-upload'
+import { gitBlobVersion, normalizeRemoteVersion } from './remote-content-cache'
 import { Store } from '@tauri-apps/plugin-store'
 import { fetch, Proxy } from '@tauri-apps/plugin-http'
 import { getFiles as getGithubFiles, getFileCommits as getGithubFileCommits } from '@/lib/sync/github'
 import { getFiles as getGiteeFiles, getFileCommits as getGiteeFileCommits } from '@/lib/sync/gitee'
 import { getFileContent as getGitlabFileContent, getFileCommits as getGitlabFileCommits, getGitlabApiBaseUrl } from '@/lib/sync/gitlab'
-import { getFileContent as getGiteaFileContent, getFileCommits as getGiteaFileCommits, getGiteaApiBaseUrl } from '@/lib/sync/gitea'
+import { getFileContent as getGiteaFileContent, getFileCommits as getGiteaFileCommits, getGiteaRequestConfig } from '@/lib/sync/gitea'
+import { getGiteaConnection } from './gitea-connection'
 import { s3HeadObject, s3DownloadBytes } from './s3'
-import { webdavHeadObject, webdavDownloadBytes } from './webdav'
+import { hasStrongWebDAVEtag, webdavHeadObject, webdavDownloadBytes } from './webdav'
 import { decodeBase64ToBytes } from './remote-file'
 import { decodeSyncText, isBinaryFilePath, syncContentBytes } from './file-content'
+import { isBM25CacheFile } from '@/config/sync-exclusions'
 import { CloudFolderConfig, S3Config, WebDAVConfig } from '@/types/sync'
 import {
   androidCloudFolderWorkspaceDownloadBytes,
@@ -17,7 +24,7 @@ import {
   supportsCloudFolderWorkspace,
 } from './cloud-folder'
 import { getSyncRepoName } from '@/lib/sync/repo-utils'
-import { getCurrentSyncContext, getSyncMetadataKey } from '@/lib/sync/sync-context'
+import { getCurrentSyncContext, getSyncMetadataKey, queueFileMetadataWrite } from '@/lib/sync/sync-context'
 import { toast } from '@/hooks/use-toast'
 import { readFile, writeTextFile, stat, mkdir, exists, remove } from '@tauri-apps/plugin-fs'
 import { getFilePathOptions, getWorkspacePath } from '@/lib/workspace'
@@ -36,11 +43,23 @@ import emitter from '@/lib/emitter'
 import useArticleStore from '@/stores/article'
 import { isFileDeletionPending } from '@/stores/file-deletion'
 import {
+  getEditorPathMutationRevision,
   markEditorPathMutation,
   prepareActiveEditorDeactivation,
   prepareActiveEditorDeactivationDurably,
   runEditorPathWriteTransaction,
 } from '@/lib/editor-deactivation'
+
+// Only overlap passive reads for the same physical target. Never retain a
+// completed result or use one for conditional writes and verification.
+const pendingNoteMetadata = new Map<string, ReturnType<typeof getRemoteFileMetadata>>()
+function sharedNoteMetadata(key: string, path: string, platform: SyncPlatform) {
+  const pending = pendingNoteMetadata.get(key)
+  if (pending) return pending
+  const request = getRemoteFileMetadata(path, 'workspace', platform, useSyncActivity.getState().scope ?? undefined).finally(() => pendingNoteMetadata.delete(key))
+  pendingNoteMetadata.set(key, request)
+  return request
+}
 
 // Store 实例缓存
 let storeInstance: Store | null = null
@@ -66,22 +85,18 @@ async function getGitlabBranch(): Promise<string> {
 /**
  * 获取 Gitea 分支配置
  */
-async function getGiteaBranch(): Promise<string> {
-  const store = await getStore()
-  return await store.get<string>('giteaBranch') || 'main'
-}
-
 /**
  * 从 store 获取本地记录的远程 SHA
  */
-export async function getLocalRecordedSha(filePath: string): Promise<string | null> {
+export async function getLocalRecordedSha(filePath: string, scopedKey?: string): Promise<string | null> {
   const store = await getStore()
   const syncedShas = await store.get<Record<string, string>>('syncedFileShas') || {}
-  const scopedKey = await getSyncMetadataKey(filePath)
-  if (Object.prototype.hasOwnProperty.call(syncedShas, scopedKey)) return syncedShas[scopedKey] || null
+  const key = scopedKey ?? await getSyncMetadataKey(filePath)
+  if (Object.prototype.hasOwnProperty.call(syncedShas, key)) return syncedShas[key] || null
 
   const context = await getCurrentSyncContext()
-  return context.workspaceKey === '__default__' ? syncedShas[filePath] || null : null
+  return context.workspaceKey === '__default__' && context.provider !== 'webdav' && context.allowLegacyMetadata
+    ? syncedShas[filePath] || null : null
 }
 
 /**
@@ -91,12 +106,17 @@ export async function setLocalRecordedSha(
   filePath: string,
   sha: string,
   scopedKey?: string,
+  expectedSha?: string | null,
 ): Promise<void> {
-  const store = await getStore()
-  const syncedShas = await store.get<Record<string, string>>('syncedFileShas') || {}
-  syncedShas[scopedKey || await getSyncMetadataKey(filePath)] = sha
-  await store.set('syncedFileShas', syncedShas)
-  await store.save()
+  const key = scopedKey ?? await getSyncMetadataKey(filePath)
+  await queueFileMetadataWrite(async () => {
+    if (expectedSha !== undefined && await getLocalRecordedSha(filePath, key) !== expectedSha) return
+    const store = await getStore()
+    const syncedShas = await store.get<Record<string, string>>('syncedFileShas') || {}
+    syncedShas[key] = sha
+    await store.set('syncedFileShas', syncedShas)
+    await store.save()
+  })
 }
 
 export interface FileMetadata {
@@ -110,6 +130,9 @@ export interface FileMetadata {
 
 export interface SyncResult {
   shouldUpdate: boolean
+  confirmed?: boolean
+  remoteMissing?: boolean
+  localGuard?: { expectedHash?: string; expectedMissing?: boolean; proofKey: string }
   action: 'none' | 'pull' | 'push' | 'conflict'
   localContent?: string
   remoteContent?: string
@@ -129,7 +152,7 @@ export async function calculateFileSha(content: string | Uint8Array): Promise<st
 /**
  * 获取本地文件元数据（增强版，处理文件名兼容性和目录检查）
  */
-export async function getLocalFileMetadata(path: string): Promise<FileMetadata> {
+export async function getLocalFileMetadata(path: string, strict = false): Promise<FileMetadata> {
   const workspace = await getWorkspacePath()
   
   // 检查并清理文件名
@@ -158,6 +181,9 @@ export async function getLocalFileMetadata(path: string): Promise<FileMetadata> 
       syncStatus: 'unknown'
     }
   } catch (error) {
+    // A failed disk read must not be interpreted as permission to create
+    // a missing file. Confirm absence separately for guarded comparisons.
+    if (strict && await exists(pathOptions.path, { baseDir: pathOptions.baseDir })) throw error
     // 如果是目录不存在的错误，这是正常的，返回未知状态
     if (error instanceof Error && 
         (error.message.includes('no such file') || 
@@ -238,21 +264,13 @@ export async function getRemoteFileInfo(path: string): Promise<{ sha?: string; l
       }
 
       case 'gitea': {
+        const { branch, revision } = await getGiteaConnection()
         const giteaRepo = await getSyncRepoName('gitea')
-        const giteaBranch = await getGiteaBranch()
-        file = await getGiteaFileContent({ path, ref: giteaBranch, repo: giteaRepo })
-        if (file) {
-          const commits = await getGiteaFileCommits({ path, repo: giteaRepo })
-          if (commits && commits.data && commits.data.length > 0) {
-            return {
-              sha: commits.data[0].sha,
-              lastModified: new Date(commits.data[0].commit.committer.date).getTime()
-            }
-          }
-          // 当前平台 API 不直接返回 SHA，返回 undefined
-          return { sha: undefined }
-        }
-        break
+        const giteaFile = await getGiteaFileContent({ path, ref: branch || undefined, repo: giteaRepo, expectedRevision: revision })
+        if (!giteaFile) break
+        const commits = await getGiteaFileCommits({ path, repo: giteaRepo, ref: branch || undefined, expectedRevision: revision })
+        const commitDate = commits ? commits.data?.[0]?.commit?.committer?.date : undefined
+        return { sha: giteaFile.sha, lastModified: commitDate ? new Date(commitDate).getTime() : undefined }
       }
 
       case 'cloudFolder': {
@@ -311,11 +329,86 @@ export async function getRemoteFileInfo(path: string): Promise<{ sha?: string; l
  * 注意：由于本地使用 SHA-256 而远程使用 Git blob SHA（SHA-1），两种算法不同
  * 因此不直接比较 SHA，而是依赖修改时间进行比较
  */
-export async function compareFileVersions(path: string): Promise<SyncResult> {
+export async function compareFileVersions(path: string, passive = false, stillCurrent?: () => boolean): Promise<SyncResult> {
+  if (isBM25CacheFile(path)) return { shouldUpdate: false, action: 'none' }
   // 检查当前平台是否是 S3
   const store = await getStore()
-  const platform = await store.get<string>('primaryBackupMethod')
-  await retryWorkspacePathMoves()
+  const platform = await store.get<SyncPlatform>('primaryBackupMethod') || 'github'
+  await retryWorkspacePathMoves(path)
+  if (stillCurrent && !stillCurrent()) return { shouldUpdate: false, action: 'none' }
+
+  // For notes a remote revision alone never proves which bytes are on disk.
+  // Legacy baselines can be upgraded only from matching bytes.
+  if (/\.md$/i.test(path) && platform !== 'local' && platform !== 'selfHosted') {
+    const proofKey = await getFileSyncProofKey(path, platform)
+    if (!proofKey) return { shouldUpdate: false, action: 'none' }
+    const before = useSyncActivity.getState().files.get(path)
+    const revision = getEditorPathMutationRevision(path)
+    if (before?.phase === 'conflict') return { shouldUpdate: true, action: 'conflict' }
+    const metadataKey = await getSyncMetadataKey(path, platform)
+    const [local, remote, proof, accepted] = await Promise.all([
+      getLocalFileMetadata(path, true), passive
+        ? sharedNoteMetadata(proofKey, path, platform)
+        : getRemoteFileMetadata(path, 'workspace', platform),
+      getFileSyncProof(proofKey), getLocalRecordedSha(path, metadataKey),
+    ])
+    const unchanged = () => !isFileDeletionPending(path) && revision === getEditorPathMutationRevision(path)
+      && (!stillCurrent || stillCurrent())
+      && useSyncActivity.getState().files.get(path) === before
+    const current = async () => await getFileSyncProofKey(path, platform) === proofKey
+      && !await store.get('platformSwitchRecovery') && unchanged()
+    if (!await current()) return { shouldUpdate: false, action: 'none' }
+    if (!remote) return { remoteMissing: true, shouldUpdate: !!local.localSha, action: local.localSha ? 'push' : 'none' }
+    if (!local.localSha) {
+      if (before?.action === 'push' && before.phase !== 'synced') return { shouldUpdate: false, action: 'none' }
+      return { shouldUpdate: true, action: 'pull', localGuard: { expectedMissing: true, proofKey } }
+    }
+    const sameVersion = !!accepted && !!normalizeRemoteVersion(accepted) && normalizeRemoteVersion(accepted) === normalizeRemoteVersion(remote.version)
+      && (platform !== 'webdav' || hasStrongWebDAVEtag(remote.version))
+    const canReceive = !before || before.phase === 'synced' || before.action === 'pull'
+    const clean = !!accepted && proof?.version === accepted && proof.hash === local.localSha && canReceive
+    if (sameVersion && proof && proof.version === accepted && (clean || before?.action === 'push')) {
+      return clean ? { confirmed: true, shouldUpdate: false, action: 'none' } : { shouldUpdate: true, action: 'push' }
+    }
+    if (clean && !sameVersion && (platform !== 'webdav' || hasStrongWebDAVEtag(remote.version))) {
+      return { shouldUpdate: true, action: 'pull', localGuard: { expectedHash: local.localSha, proofKey } }
+    }
+    // Older verified switches saved the scoped Git blob ID without a byte
+    // receipt. Only accept it when these exact local bytes reproduce that ID.
+    if (passive && canReceive && accepted && proof?.version !== accepted
+      && ['github', 'gitee', 'gitlab', 'gitea'].includes(platform) && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(accepted)
+      && (await store.get<Record<string, string>>('syncedFileShas'))?.[metadataKey] === accepted
+      && (sameVersion || ((await store.get<Record<string, number>>('lastSyncTimes'))?.[metadataKey] ?? 0) > 0)
+      && !await fileSyncProofInvalidated(proofKey)) {
+      const options = await getFilePathOptions(path)
+      const bytes = await readFile(options.path, { baseDir: options.baseDir })
+      if (await gitBlobVersion(bytes, accepted.length) === accepted && await calculateFileSha(bytes) === local.localSha && await current()) {
+        if (sameVersion) {
+          await recordFileSyncProof(proofKey, bytes, accepted, unchanged, path)
+          return { shouldUpdate: false, action: 'none', confirmed: await current() }
+        }
+        return { shouldUpdate: true, action: 'pull', localGuard: { expectedHash: local.localSha, proofKey } }
+      }
+    }
+    const snapshot = await readNoteSnapshot(path, platform)
+    const matches = await calculateFileSha(snapshot.content) === local.localSha
+    if (!await current()) return { shouldUpdate: false, action: 'none' }
+    if (matches) {
+      await setLocalRecordedSha(path, snapshot.version, metadataKey, accepted)
+      if (await getLocalRecordedSha(path, metadataKey) !== (snapshot.version || null) || !await current()) {
+        return { shouldUpdate: false, action: 'none' }
+      }
+      await recordFileSyncProof(proofKey, snapshot.content, snapshot.version, unchanged, path)
+      if (!unchanged()) return { shouldUpdate: false, action: 'none' }
+      return { confirmed: true, shouldUpdate: false, action: 'none' }
+    }
+    if (clean) return { shouldUpdate: true, action: 'pull', localGuard: { expectedHash: local.localSha, proofKey } }
+    if (accepted && sameVersion && proof?.version === accepted && normalizeRemoteVersion(snapshot.version) === normalizeRemoteVersion(accepted)) {
+      return { shouldUpdate: true, action: 'push' }
+    }
+    updateTransfer(path, 'pull', 'conflict')
+    return { shouldUpdate: true, action: 'conflict' }
+  }
 
   if (platform === 's3') {
     return compareS3FileVersions(path)
@@ -491,9 +584,9 @@ export async function pullRemoteFile(path: string): Promise<string> {
       }
 
       case 'gitea': {
+        const { branch, revision } = await getGiteaConnection()
         const giteaRepo = await getSyncRepoName('gitea')
-        const giteaBranch = await getGiteaBranch()
-        file = await getGiteaFileContent({ path, ref: giteaBranch, repo: giteaRepo })
+        file = await getGiteaFileContent({ path, ref: branch || undefined, repo: giteaRepo, expectedRevision: revision })
         if (file && typeof file.content === 'string') {
           return requireSyncText(path, decodeBase64ToBytes(file.content))
         }
@@ -778,6 +871,24 @@ export async function autoSyncIfNeeded(path: string, options: {
  */
 async function performSync(path: string, enableConflictResolution: boolean): Promise<string | null> {
   try {
+    // Never route a Markdown pull through the legacy line-union resolver.
+    // Re-plan after a confirmation dialog, which may have outlived an edit.
+    if (/\.md$/i.test(path)) {
+      const { getSyncManager } = await import('./sync-manager')
+      const revision = getEditorPathMutationRevision(path)
+      const entry = useSyncActivity.getState().files.get(path)
+      const comparison = await compareFileVersions(path)
+      const current = () => useSyncActivity.getState().files.get(path) === entry
+        && getEditorPathMutationRevision(path) === revision
+      if (!current() || comparison.action !== 'pull' || !comparison.localGuard) return null
+      const result = await getSyncManager().pullFile(path, revision, {
+        ...comparison.localGuard, automatic: true, isCurrent: current,
+      })
+      if (result.action === 'conflict' && current()) updateTransfer(path, 'pull', 'conflict')
+      if (!result.success || result.action !== 'pull' || result.content === undefined) return null
+      emitter.emit('sync-content-updated', { path, content: result.content })
+      return result.content
+    }
     if (isBinaryFilePath(path)) {
       const { getSyncManager } = await import('./sync-manager')
       await getSyncManager().pullFile(path)
@@ -1004,15 +1115,16 @@ export async function hasNetworkConnection(): Promise<boolean> {
           proxy = { all: gitlabProxyUrl }
         }
         break
-      case 'gitea':
-        token = await store.get<string>('giteaAccessToken') || ''
-        url = `${await getGiteaApiBaseUrl()}/user`
-        // Gitea 自建实例可能需要代理
-        const giteaProxyUrl = await store.get<string>('proxy')
-        if (giteaProxyUrl) {
-          proxy = { all: giteaProxyUrl }
+      case 'gitea': {
+        try {
+          const { baseUrl, headers, proxy } = await getGiteaRequestConfig()
+          return (await fetch(`${baseUrl}/user`, {
+            method: 'GET', signal: controller.signal, headers, proxy, maxRedirections: 0,
+          })).ok
+        } finally {
+          clearTimeout(timeoutId)
         }
-        break
+      }
       case 'cloudFolder': {
         clearTimeout(timeoutId)
         const config = await store.get<CloudFolderConfig>('cloudFolderSyncConfig')
@@ -1027,7 +1139,9 @@ export async function hasNetworkConnection(): Promise<boolean> {
           authenticatedClient,
           getProfile,
           isSelfHostedAuthenticationError,
+          selfHostedSessionNeedsLogin,
         } = await import('@/lib/self-hosted-sync/profile')
+        if (await selfHostedSessionNeedsLogin(profileId)) return false
         try {
           const { client } = await authenticatedClient(profileId)
           await client.capabilities()
@@ -1186,8 +1300,8 @@ export async function compareS3FileVersions(path: string): Promise<SyncResult> {
  * 使用 ETag 进行比较
  */
 export async function compareWebDAVFileVersions(path: string): Promise<SyncResult> {
-  // 获取 WebDAV 配置
   const store = await getStore()
+  const context = await getWorkspacePathMoveContext()
   const config = await store.get<WebDAVConfig>('webdavSyncConfig')
   if (!config) {
     return { shouldUpdate: false, action: 'none', reason: 'WebDAV 未配置' }
@@ -1197,11 +1311,9 @@ export async function compareWebDAVFileVersions(path: string): Promise<SyncResul
   const proxyUrl = await store.get<string>('proxy')
   const proxy = proxyUrl ? { all: proxyUrl } : undefined
 
-  // 获取本地文件的元数据
+  const metadataKey = await getSyncMetadataKey(path, 'webdav')
   const localMeta = await getLocalFileMetadata(path)
-
-  // Use the durable baseline so a restart or rename does not forget it.
-  const localRecordedEtag = normalizeRemoteVersion(await getLocalRecordedSha(path) || undefined)
+  const recordedEtag = await getLocalRecordedSha(path, metadataKey)
 
   // 获取远程文件的 ETag
   const remoteInfo = await webdavHeadObject(config, path, proxy)
@@ -1227,41 +1339,31 @@ export async function compareWebDAVFileVersions(path: string): Promise<SyncResul
     }
   }
 
-  const remoteEtag = normalizeRemoteVersion(remoteInfo.etag)
-  // 比较 ETag
-  if (localRecordedEtag && remoteEtag && localRecordedEtag !== remoteEtag) {
-    return {
-      shouldUpdate: true,
-      action: 'pull',
-      reason: '远程文件已更新（ETag 不匹配），需要拉取更新'
-    }
+  const hasBaseline = hasStrongWebDAVEtag(recordedEtag)
+  const remoteSnapshot = hasBaseline && hasStrongWebDAVEtag(remoteInfo.etag)
+    ? null : await readVersionedWorkspaceFile(path, 'webdav').catch(() => null)
+  const remoteEtag = remoteSnapshot?.version ?? remoteInfo.etag
+  if (hasBaseline && hasStrongWebDAVEtag(remoteEtag)) {
+    return recordedEtag === remoteEtag
+      ? { shouldUpdate: false, action: 'none', reason: 'ETag 匹配，文件已同步' }
+      : { shouldUpdate: true, action: 'pull', reason: '远程文件已更新（ETag 不匹配），需要拉取更新' }
   }
 
-  // ETag 匹配
-  if (localRecordedEtag && localRecordedEtag === remoteEtag) {
-    return {
-      shouldUpdate: false,
-      action: 'none',
-      reason: 'ETag 匹配，文件已同步'
-    }
-  }
-
-  // 没有本地记录的 ETag，记录并检查时间
-  // 使用修改时间比较
-  const localTime = localMeta.lastModified || 0
-  const remoteTime = remoteInfo.lastModified ? new Date(remoteInfo.lastModified).getTime() : 0
-
-  if (localTime > remoteTime) {
-    return {
-      shouldUpdate: true,
-      action: 'push',
-      reason: '本地文件较新，需要推送'
-    }
+  // Adopt a baseline only from a GET whose bytes match the local snapshot.
+  if (context && remoteSnapshot && await calculateFileSha(remoteSnapshot.content) === localMeta.localSha) {
+    return runWorkspacePathPullWrite<SyncResult>(async () => {
+      if (await store.get('platformSwitchRecovery') || isFileDeletionPending(path)
+        || await getWorkspacePathMoveContext() !== context || await getSyncMetadataKey(path, 'webdav') !== metadataKey) {
+        return { shouldUpdate: false, action: 'none' }
+      }
+      await setLocalRecordedSha(path, remoteSnapshot.version, metadataKey, recordedEtag)
+      return { shouldUpdate: false, action: 'none', reason: '文件内容匹配，已确认远端版本' }
+    })
   }
 
   return {
     shouldUpdate: true,
-    action: 'pull',
-    reason: '远程文件较新，需要拉取'
+    action: 'conflict',
+    reason: '无法确认本地内容对应的 WebDAV 版本，需要手动处理'
   }
 }

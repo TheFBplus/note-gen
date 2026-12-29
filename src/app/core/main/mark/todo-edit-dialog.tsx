@@ -1,3 +1,4 @@
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { Mark } from "@/db/marks"
 import { useTranslations } from 'next-intl'
 import {
@@ -13,20 +14,14 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { useState, useEffect, useCallback, useRef } from "react"
-import useMarkStore from "@/stores/mark"
+import { useState, useCallback, useRef } from "react"
+import { useRecordDetailSave } from "./use-record-detail-save"
 import useTagStore from "@/stores/tag"
 import { ArrowDown, ArrowUp, CheckSquare, Minus } from "lucide-react"
-import { parseTodoMarkContent, TodoSubtask } from "./mark-list-item-content"
-import type { Priority } from "./todo-form"
+import { parseTodoMarkContent, patchTodoMarkContent, type ParsedTodoMark } from "./mark-list-item-content"
 
-interface TodoData {
-  title: string
-  description: string
-  completed: boolean
-  priority: Priority
-  subtasks: TodoSubtask[]
-}
+type Priority = ParsedTodoMark['priority']
+type TodoData = ParsedTodoMark
 
 interface TodoEditDialogProps {
   mark: Mark
@@ -36,46 +31,41 @@ interface TodoEditDialogProps {
 
 export function TodoEditDialog({ mark, open, onOpenChange }: TodoEditDialogProps) {
   const t = useTranslations()
-  const { updateMark } = useMarkStore()
+  const { save } = useRecordDetailSave(mark)
   const { fetchTags, getCurrentTag } = useTagStore()
 
-  const [todoData, setTodoData] = useState<TodoData>(() => parseTodoMarkContent(mark))
+  const [todoData, setTodoData] = useState<TodoData>(() => parseTodoMarkContent(mark, { preserveFormatting: true }))
   const titleInputRef = useRef<HTMLInputElement | null>(null)
 
-  useEffect(() => {
+  if (useInputsChanged([open, mark])) {
     if (open && mark) {
-      setTodoData(parseTodoMarkContent(mark))
+      setTodoData(parseTodoMarkContent(mark, { preserveFormatting: true }))
     }
-  }, [open, mark])
+  }
 
   const persistTodoData = useCallback(async (nextTodoData: TodoData) => {
     setTodoData(nextTodoData)
-    await updateMark({
-      ...mark,
-      desc: nextTodoData.title.trim(),
-      content: JSON.stringify(nextTodoData)
-    })
+    const changes = Object.fromEntries(
+      (['title', 'description', 'completed', 'priority'] as const)
+        .filter(key => nextTodoData[key] !== todoData[key])
+        .map(key => [key, nextTodoData[key]]),
+    )
+    if (!await save(latest => patchTodoMarkContent(latest, changes))) return
 
     await fetchTags()
     getCurrentTag()
-  }, [fetchTags, getCurrentTag, mark, updateMark])
+  }, [fetchTags, getCurrentTag, save, todoData])
 
   const handleOpenAutoFocus = useCallback((event: Event) => {
     event.preventDefault()
+    titleInputRef.current?.focus({ preventScroll: true })
   }, [])
-
-  const handleAnimationEnd = useCallback((event: React.AnimationEvent<HTMLDivElement>) => {
-    if (!open || event.currentTarget.dataset.state !== 'open') return
-
-    titleInputRef.current?.focus()
-  }, [open])
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         className="min-w-full md:min-w-[550px]"
         onOpenAutoFocus={handleOpenAutoFocus}
-        onAnimationEnd={handleAnimationEnd}
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">

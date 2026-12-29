@@ -21,6 +21,38 @@ export interface ConfirmationPreview {
 }
 
 const TOOL_CONFIRMATION_DISPLAY: Record<string, ToolConfirmationDisplayConfig> = {
+  conversation_archive: {
+    titleKey: 'record.chat.input.agent.confirmation.tools.conversation_archive.title',
+    descriptionKey: 'record.chat.input.agent.confirmation.tools.conversation_archive.description',
+    summaryFields: ['id'],
+    parameterLabels: { id: 'record.chat.input.agent.confirmation.tools.conversation_rename.id' },
+  },
+  conversation_restore: {
+    titleKey: 'record.chat.input.agent.confirmation.tools.conversation_restore.title',
+    descriptionKey: 'record.chat.input.agent.confirmation.tools.conversation_restore.description',
+    summaryFields: ['id'],
+    parameterLabels: { id: 'record.chat.input.agent.confirmation.tools.conversation_rename.id' },
+  },
+  conversation_create: {
+    titleKey: 'record.chat.input.agent.confirmation.tools.conversation_create.title',
+    descriptionKey: 'record.chat.input.agent.confirmation.tools.conversation_create.description',
+    summaryFields: ['title', 'content'],
+    hiddenFields: ['mode'],
+    contentFields: ['content'],
+    parameterLabels: {
+      title: 'record.chat.input.agent.confirmation.tools.conversation_create.conversationTitle',
+      content: 'record.chat.input.agent.confirmation.tools.conversation_create.content',
+    },
+  },
+  conversation_rename: {
+    titleKey: 'record.chat.input.agent.confirmation.tools.conversation_rename.title',
+    descriptionKey: 'record.chat.input.agent.confirmation.tools.conversation_rename.description',
+    summaryFields: ['id', 'title'],
+    parameterLabels: {
+      id: 'record.chat.input.agent.confirmation.tools.conversation_rename.id',
+      title: 'record.chat.input.agent.confirmation.tools.conversation_create.conversationTitle',
+    },
+  },
   memory_create: {
     titleKey: 'record.chat.input.agent.confirmation.tools.create_memory.title',
     descriptionKey: 'record.chat.input.agent.confirmation.tools.create_memory.description',
@@ -73,6 +105,35 @@ const TOOL_CONFIRMATION_DISPLAY: Record<string, ToolConfirmationDisplayConfig> =
     summaryFields: ['content'],
     contentFields: ['content'],
   },
+  canvas_insert_generated_image: {
+    titleKey: 'record.chat.input.agent.confirmation.tools.canvas_insert_generated_image.title',
+    descriptionKey: 'record.chat.input.agent.confirmation.tools.canvas_insert_generated_image.description',
+  },
+  image_generate: {
+    titleKey: 'record.chat.input.agent.confirmation.tools.image_generate.title',
+    descriptionKey: 'record.chat.input.agent.confirmation.tools.image_generate.description',
+    summaryFields: ['model', 'target', 'size', 'prompt'],
+    contentFields: ['prompt'],
+    parameterLabels: {
+      model: 'canvas.imageGeneration.model',
+      count: 'settings.imageGeneration.count',
+      quality: 'settings.imageGeneration.quality',
+      background: 'settings.imageGeneration.background',
+      style: 'settings.imageGeneration.style',
+      format: 'settings.imageGeneration.format',
+      language: 'settings.imageGeneration.language',
+      resolution: 'settings.imageGeneration.resolution',
+      upload: 'settings.imageGeneration.upload',
+      enhance: 'settings.imageGeneration.enhance',
+      prefix: 'settings.imageGeneration.prefix',
+      negative: 'settings.imageGeneration.negative',
+      position: 'settings.imageGeneration.position',
+      references: 'canvas.imageGeneration.reference',
+      target: 'record.chat.input.agent.confirmation.tools.image_generate.target',
+      size: 'record.chat.input.agent.confirmation.tools.image_generate.size',
+      prompt: 'record.chat.input.agent.confirmation.tools.image_generate.prompt',
+    },
+  },
   canvas_apply_operations: {
     titleKey: 'record.chat.input.agent.confirmation.tools.canvas_apply_operations.title',
     descriptionKey: 'record.chat.input.agent.confirmation.tools.canvas_apply_operations.description',
@@ -95,6 +156,12 @@ const TOOL_CONFIRMATION_DISPLAY: Record<string, ToolConfirmationDisplayConfig> =
     descriptionKey: 'record.chat.input.agent.confirmation.tools.delete_folder.description',
     summaryFields: ['folderPath'],
   },
+  skill_exec_command: {
+    titleKey: 'record.chat.input.agent.confirmation.tools.skill_exec_command.title',
+    descriptionKey: 'record.chat.input.agent.confirmation.tools.skill_exec_command.description',
+    summaryFields: ['skill_id', 'script_id', 'program', 'language', 'code', 'args', 'workdir', 'create_dirs', 'timeout'],
+    contentFields: ['code'],
+  },
   skill_execute_script: {
     titleKey: 'record.chat.input.agent.confirmation.tools.execute_skill_script.title',
     descriptionKey: 'record.chat.input.agent.confirmation.tools.execute_skill_script.description',
@@ -110,6 +177,11 @@ const TOOL_CONFIRMATION_DISPLAY: Record<string, ToolConfirmationDisplayConfig> =
     descriptionKey: 'record.chat.input.agent.confirmation.tools.run_skill_code.description',
     summaryFields: ['skill_id', 'language', 'code', 'args', 'timeout'],
     contentFields: ['code'],
+  },
+  skill_install_program: {
+    titleKey: 'record.chat.input.agent.confirmation.tools.install_skill_program.title',
+    descriptionKey: 'record.chat.input.agent.confirmation.tools.install_skill_program.description',
+    summaryFields: ['skill_id', 'program'],
   },
   skill_install_node_dependencies: {
     titleKey: 'record.chat.input.agent.confirmation.tools.install_skill_node_dependencies.title',
@@ -216,8 +288,13 @@ export function formatConfirmationPreview(
 
   return {
     titleKey: config?.titleKey ?? 'record.chat.input.agent.confirmation.fallback.title',
-    descriptionKey:
-      config?.descriptionKey ?? 'record.chat.input.agent.confirmation.fallback.description',
+    descriptionKey: toolName === 'image_generate' && params.target === 'note'
+      ? 'record.chat.input.agent.confirmation.tools.image_generate.noteDescription'
+      : toolName === 'image_generate' && params.target === 'canvas'
+      ? 'record.chat.input.agent.confirmation.tools.image_generate.canvasDescription'
+      : toolName === 'conversation_create' && params.mode === 'handoff'
+        ? 'record.chat.input.agent.confirmation.tools.conversation_create.handoff'
+        : config?.descriptionKey ?? 'record.chat.input.agent.confirmation.fallback.description',
     fields: fieldNames.map((name) => ({
       name,
       labelKey: config?.parameterLabels?.[name]

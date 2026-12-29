@@ -1,4 +1,4 @@
-import { getDb } from './index'
+import { ensureChatColumns, getDb } from './index'
 import { enqueueAutoDataSync } from '@/lib/sync/auto-data-sync-queue'
 import { nextConversationSyncTimestamp } from './conversation-sync-state'
 
@@ -21,8 +21,23 @@ export interface ConversationCompaction {
 
 export type NewConversationCompaction = Omit<ConversationCompaction, 'id' | 'createdAt' | 'revision'>
 
+type ChatDatabase = Awaited<ReturnType<typeof getDb>>
+const compactionSchema = new WeakMap<ChatDatabase, Promise<void>>()
+
 export async function initConversationCompactionsDb() {
   const db = await getDb()
+  let schema = compactionSchema.get(db)
+  if (!schema) {
+    schema = createCompactionSchema(db).catch(error => {
+      compactionSchema.delete(db)
+      throw error
+    })
+    compactionSchema.set(db, schema)
+  }
+  return schema
+}
+
+async function createCompactionSchema(db: ChatDatabase) {
   await db.execute(`
     create table if not exists conversation_compactions (
       id integer primary key autoincrement,
@@ -34,33 +49,25 @@ export async function initConversationCompactionsDb() {
       summaryTokenCount integer not null,
       model text not null,
       promptVersion integer not null,
+      retainedTurnCount integer not null default 0,
+      prunedToolResultCount integer not null default 0,
+      prunedToolTokenCount integer not null default 0,
       revision integer not null,
       createdAt integer not null
     )
   `)
-  for (const column of [
-    'retainedTurnCount integer not null default 0',
-    'prunedToolResultCount integer not null default 0',
-    'prunedToolTokenCount integer not null default 0',
-  ]) {
-    try {
-      await db.execute(`alter table conversation_compactions add column ${column}`)
-    } catch {
-      // Idempotent migration.
-    }
-  }
+  await ensureChatColumns('conversation_compactions', {
+    retainedTurnCount: 'integer not null default 0',
+    prunedToolResultCount: 'integer not null default 0',
+    prunedToolTokenCount: 'integer not null default 0',
+  })
   await db.execute(`
     create index if not exists idx_conversation_compactions_latest
     on conversation_compactions(conversationId, revision desc)
   `)
 }
 
-export async function getLatestConversationCompaction(
-  conversationId: number
-): Promise<ConversationCompaction | null> {
-  const db = await getDb()
-  const result = await db.select<ConversationCompaction[]>(
-    `select
+const compactionSelect = `select
        id,
        conversationId,
        summary,
@@ -75,13 +82,33 @@ export async function getLatestConversationCompaction(
        coalesce(prunedToolTokenCount, 0) as prunedToolTokenCount,
        revision,
        createdAt
-     from conversation_compactions
-     where conversationId = $1
+     from conversation_compactions`
+
+export async function getLatestConversationCompaction(
+  conversationId: number
+): Promise<ConversationCompaction | null> {
+  const db = await getDb()
+  const result = await db.select<ConversationCompaction[]>(
+    `${compactionSelect} where conversationId = $1
      order by revision desc
      limit 1`,
     [conversationId]
   )
   return result[0] || null
+}
+
+/** Use the existing (conversationId, revision) index without loading older summaries. */
+export async function getLatestConversationCompactions(ids: number[]) {
+  const db = await getDb()
+  const rows = await db.select<ConversationCompaction[]>(
+    `${compactionSelect} where id in (
+       select (select c.id from conversation_compactions c
+               where c.conversationId = requested.value order by c.revision desc limit 1)
+       from json_each($1) as requested
+     )`,
+    [JSON.stringify(ids)],
+  )
+  return new Map(rows.map(row => [row.conversationId, row]))
 }
 
 export async function insertConversationCompaction(compaction: NewConversationCompaction) {

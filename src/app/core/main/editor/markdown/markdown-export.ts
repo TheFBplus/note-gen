@@ -1,33 +1,62 @@
 'use client'
 
 import { save } from '@tauri-apps/plugin-dialog'
-import { readTextFile, writeTextFile } from '@tauri-apps/plugin-fs'
+import { BaseDirectory, readFile, readTextFile, writeTextFile } from '@tauri-apps/plugin-fs'
 import type { JSONContent } from '@tiptap/core'
 import TaskItem from '@tiptap/extension-task-item'
-import TaskList from '@tiptap/extension-task-list'
 import { MarkdownManager } from '@tiptap/markdown'
 import { WikiMetadata } from './wiki-metadata-extension'
 import StarterKit from '@tiptap/starter-kit'
 import { renderMarkdownExportFragment } from '@/lib/markdown/export-document'
+import { getLocalFileUrl } from './editor-file-links'
+import { toast } from '@/hooks/use-toast'
 import { checkIsTauri } from '@/lib/check'
 import { resolveImagePathFromMarkdown } from '@/lib/markdown-image-path'
-import { convertImageByWorkspace } from '@/lib/utils'
+import { getRecordInlineImagePath, RECORD_INLINE_IMAGE_EXTENSIONS } from '@/lib/record-inline-images'
+import { convertImage, convertImageByWorkspace, isHttpUrl } from '@/lib/utils'
 import { getFilePathOptions } from '@/lib/workspace'
 import { shouldTransformImageSrcToWorkspaceAsset } from './image-src'
 import { GitHubAlertBlockquote } from './github-alert-blockquote'
+import { MarkdownListItem } from './markdown-list-item'
 import { MarkdownOrderedList } from './markdown-ordered-list'
+import { MarkdownTaskList } from './markdown-task-list'
+import { createIsolatedMarkdownLexer } from './markdown-tokenizers'
 
 export type MarkdownExportFormat = 'markdown' | 'html' | 'json' | 'pdf'
+type ExportResult = 'saved' | 'print-dialog' | false
 
 export interface MarkdownExportSource {
   baseName: string
   markdown: string | (() => string | Promise<string>)
   json?: JSONContent | (() => JSONContent | Promise<JSONContent>)
   sourcePath?: string
+  kind?: 'record'
 }
 
 export interface MarkdownExportOptions {
   onPdfRenderStart?: () => void
+}
+
+export async function withExportFeedback(
+  controls: (key: 'preparePdf' | 'printReady' | 'saveAsPdf' | 'exportDone') => string,
+  run: (options: MarkdownExportOptions) => Promise<ExportResult>,
+) {
+  let progress: ReturnType<typeof toast> | undefined
+  try {
+    const result = await run({
+      onPdfRenderStart: () => {
+        progress = toast({ title: controls('preparePdf'), duration: Infinity })
+      },
+    })
+    if (!result) return
+    const notify = progress?.update ?? toast
+    notify(result === 'print-dialog'
+      ? { title: controls('printReady'), description: controls('saveAsPdf'), duration: 5000 }
+      : { title: controls('exportDone'), duration: 3000 })
+    progress = undefined
+  } finally {
+    progress?.dismiss()
+  }
 }
 
 const IMAGE_LOAD_TIMEOUT_MS = 5000
@@ -36,6 +65,14 @@ const PRINT_EXPORT_STORE = 'print-export.json'
 const PRINT_WINDOW_START_TIMEOUT_MS = 15000
 const DIRECT_PDF_EXPORT_TIMEOUT_MS = 75000
 const CSS_URL_PATTERN = /url\(\s*(['"]?)([^'"\)]+)\1\s*\)/g
+const RECORD_IMAGE_DIRECTORIES = new Set(['image', 'screenshot', 'link-assets'])
+const IMAGE_SUBTYPE_ALIASES: Record<string, string> = {
+  ico: 'x-icon',
+  jfif: 'jpeg',
+  jpg: 'jpeg',
+  svg: 'svg+xml',
+  tif: 'tiff',
+}
 
 interface TauriPrintDocument {
   html: string
@@ -193,6 +230,12 @@ export function getMarkdownExportBaseName(filePath?: string) {
   return sanitizeExportFileName(fileName.replace(/\.[^/.\\]+$/, ''))
 }
 
+function getExportDocumentName(source: MarkdownExportSource) {
+  return source.kind === 'record'
+    ? sanitizeExportFileName(source.baseName)
+    : getMarkdownExportBaseName(source.baseName)
+}
+
 function ensureExtension(path: string, extension: string) {
   return path.toLowerCase().endsWith(`.${extension}`) ? path : `${path}.${extension}`
 }
@@ -223,38 +266,45 @@ function downloadBlob(blob: Blob, filename: string) {
 
 async function saveTextExport(
   content: string,
-  filename: string,
+  baseName: string,
   extension: string,
   mimeType: string,
   filterName: string,
-) {
+): Promise<ExportResult> {
+  const filename = `${baseName}.${extension}`
   if (checkIsTauri()) {
+    const { platform } = await import('@tauri-apps/plugin-os')
+    const isAndroid = platform() === 'android'
     const selectedPath = await save({
       title: '导出',
       defaultPath: filename,
-      filters: [{ name: filterName, extensions: [extension] }],
+      filters: [{ name: filterName, extensions: [isAndroid ? mimeType : extension] }],
     })
 
     if (!selectedPath) {
       return false
     }
 
-    await writeTextFile(ensureExtension(selectedPath, extension), content)
-    return true
+    // Android grants write access to the document URI returned by the picker.
+    const outputPath = isAndroid ? selectedPath : ensureExtension(selectedPath, extension)
+    await writeTextFile(outputPath, content)
+    return 'saved'
   }
 
   downloadTextFile(content, filename, mimeType)
-  return true
+  return 'saved'
 }
 
 function getMarkdownManager() {
   if (!markdownManager) {
     markdownManager = new MarkdownManager({
+      marked: createIsolatedMarkdownLexer() as unknown as NonNullable<ConstructorParameters<typeof MarkdownManager>[0]>['marked'],
       extensions: [
         GitHubAlertBlockquote,
-        StarterKit.configure({ blockquote: false, orderedList: false }),
+        StarterKit.configure({ blockquote: false, orderedList: false, listItem: false }),
+        MarkdownListItem,
         MarkdownOrderedList,
-        TaskList,
+        MarkdownTaskList,
         TaskItem.configure({ nested: true }),
         WikiMetadata,
       ],
@@ -298,16 +348,75 @@ function sanitizeExportHtml(html: string) {
   return template.innerHTML
 }
 
-async function resolveMarkdownImageSources(html: string, sourcePath?: string) {
+function getRecordImagePath(src: string) {
+  const inlinePath = getRecordInlineImagePath(src)
+  if (inlinePath) return inlinePath
+
+  const path = resolveImagePathFromMarkdown('', src).replace(/\\/g, '/')
+  const segments = path.split('/')
+  return segments.length > 1 && RECORD_IMAGE_DIRECTORIES.has(segments[0])
+    && segments.every(segment => segment && !segment.startsWith('.') && !segment.includes(':'))
+    ? path
+    : undefined
+}
+
+async function inlineRecordImage(path: string) {
+  const extension = path.split('.').pop()?.toLowerCase() ?? ''
+  const type = RECORD_INLINE_IMAGE_EXTENSIONS.some(value => value === extension)
+    ? `image/${IMAGE_SUBTYPE_ALIASES[extension] ?? extension}`
+    : undefined
+
+  try {
+    const response = await fetch(new URL(await convertImage(path), document.baseURI))
+    if (response.ok) {
+      const blob = await response.blob()
+      if (blob.type.startsWith('image/')) return await blobToDataUrl(blob)
+      if (type) return await blobToDataUrl(new Blob([blob], { type }))
+    }
+  } catch {
+    // Some webviews cannot fetch an asset protocol URL even when an image can display it.
+  }
+
+  if (!type || !checkIsTauri()) return undefined
+
+  try {
+    const bytes = await readFile(path, { baseDir: BaseDirectory.AppData })
+    return await blobToDataUrl(new Blob([new Uint8Array(bytes)], { type }))
+  } catch {
+    return undefined
+  }
+}
+
+async function resolveMarkdownImageSources(html: string, sourcePath?: string, isRecord = false) {
   const template = document.createElement('template')
   template.innerHTML = html
   const images = Array.from(template.content.querySelectorAll('img'))
 
   await Promise.all(images.map(async (image) => {
-    const src = image.getAttribute('src')
-    if (!src || /^(?:data:|blob:)/i.test(src)) {
-      return
+    let src = image.getAttribute('src')
+    if (isRecord) {
+      src = image.getAttribute('data-notegen-export-src')
+      image.removeAttribute('data-notegen-export-src')
+      image.removeAttribute('src')
+      if (!src) return
+
+      if (/^data:image\//i.test(src)) {
+        image.setAttribute('src', src)
+        return
+      }
+      if (isHttpUrl(src)) {
+        // The original URL is still usable if the browser cannot fetch the image for embedding.
+        image.setAttribute('src', src)
+      } else if (!/^blob:/i.test(src)) {
+        const path = getRecordImagePath(src)
+        if (!path) return
+        const dataUrl = await inlineRecordImage(path)
+        if (dataUrl) image.setAttribute('src', dataUrl)
+        return
+      }
     }
+
+    if (!src || (!isRecord && /^(?:data:|blob:)/i.test(src))) return
 
     if (sourcePath && shouldTransformImageSrcToWorkspaceAsset(src)) {
       const fullRelativePath = resolveImagePathFromMarkdown(sourcePath, src)
@@ -361,9 +470,13 @@ async function waitForDocumentResources(frameDocument: Document) {
   await frameDocument.fonts?.ready
 }
 
-export async function renderMarkdownToHtml(markdown: string, sourcePath?: string) {
-  const { html } = await renderMarkdownExportFragment(markdown)
-  return await resolveMarkdownImageSources(sanitizeExportHtml(html), sourcePath)
+export async function renderMarkdownToHtml(markdown: string, sourcePath?: string, kind?: MarkdownExportSource['kind'], format: 'html' | 'pdf' = 'html') {
+  const isRecord = kind === 'record'
+  const pdf = format === 'pdf' ? {
+    baseUrl: sourcePath && !isRecord && checkIsTauri() ? await getLocalFileUrl(sourcePath) : undefined,
+  } : undefined
+  const { html } = await renderMarkdownExportFragment(markdown, { deferImages: isRecord, pdf })
+  return await resolveMarkdownImageSources(sanitizeExportHtml(html), sourcePath, isRecord)
 }
 
 function blobToDataUrl(blob: Blob) {
@@ -468,11 +581,11 @@ ${body}
 </html>`
 }
 
-export async function buildMarkdownExportDocument(source: MarkdownExportSource) {
-  const fileName = getMarkdownExportBaseName(source.baseName)
+export async function buildMarkdownExportDocument(source: MarkdownExportSource, format: 'html' | 'pdf' = 'html') {
+  const fileName = getExportDocumentName(source)
   const markdown = await getValue(source.markdown)
   const [body, styles] = await Promise.all([
-    renderMarkdownToHtml(markdown, source.sourcePath),
+    renderMarkdownToHtml(markdown, source.sourcePath, source.kind, format),
     collectExportStyles(),
   ])
 
@@ -522,7 +635,7 @@ async function openTauriPrintWindow(html: string, title: string, outputPath?: st
   } satisfies TauriPrintDocument)
   await store.save()
 
-  return await new Promise<boolean>((resolve, reject) => {
+  return await new Promise<ExportResult>((resolve, reject) => {
     let settled = false
     let removeCompletionListener: (() => void) | undefined
     const timeout = window.setTimeout(() => {
@@ -534,7 +647,7 @@ async function openTauriPrintWindow(html: string, title: string, outputPath?: st
       await store.save()
     }
 
-    const finish = (result: boolean) => {
+    const finish = (result: ExportResult) => {
       if (settled) return
       settled = true
       window.clearTimeout(timeout)
@@ -555,7 +668,7 @@ async function openTauriPrintWindow(html: string, title: string, outputPath?: st
       if (completionEvent) {
         removeCompletionListener = await once<{ success: boolean; error?: string }>(completionEvent, (event) => {
           if (event.payload.success) {
-            finish(true)
+            finish('saved')
           } else {
             void finishWithError(new Error(event.payload.error || '原生 PDF 导出失败'))
           }
@@ -572,7 +685,7 @@ async function openTauriPrintWindow(html: string, title: string, outputPath?: st
       })
 
       await printWindow.once('tauri://created', () => {
-        if (!outputPath) finish(true)
+        if (!outputPath) finish('print-dialog')
       })
       await printWindow.once<string>('tauri://error', (event) => {
         void finishWithError(new Error(`PDF 打印窗口启动失败：${event.payload}`))
@@ -588,8 +701,8 @@ async function notifyPdfRenderStart(options?: MarkdownExportOptions) {
   await waitForAnimationFrame()
 }
 
-async function printExportDocument(source: MarkdownExportSource, options?: MarkdownExportOptions) {
-  const fileName = getMarkdownExportBaseName(source.baseName)
+async function printExportDocument(source: MarkdownExportSource, options?: MarkdownExportOptions): Promise<ExportResult> {
+  const fileName = getExportDocumentName(source)
 
   if (checkIsTauri()) {
     const { platform } = await import('@tauri-apps/plugin-os')
@@ -608,14 +721,14 @@ async function printExportDocument(source: MarkdownExportSource, options?: Markd
 
     await notifyPdfRenderStart(options)
     return await openTauriPrintWindow(
-      await buildMarkdownExportDocument(source),
+      await buildMarkdownExportDocument(source, 'pdf'),
       fileName,
       outputPath,
     )
   }
 
   await notifyPdfRenderStart(options)
-  const html = await buildMarkdownExportDocument(source)
+  const html = await buildMarkdownExportDocument(source, 'pdf')
 
   const iframe = createPrintFrame(html)
 
@@ -640,7 +753,7 @@ async function printExportDocument(source: MarkdownExportSource, options?: Markd
     window.setTimeout(cleanup, PRINT_FRAME_CLEANUP_DELAY_MS)
     printWindow.focus()
     printWindow.print()
-    return true
+    return 'print-dialog'
   } catch (error) {
     iframe.remove()
     throw error
@@ -652,12 +765,12 @@ export async function exportMarkdownSource(
   source: MarkdownExportSource,
   options?: MarkdownExportOptions,
 ) {
-  const fileName = getMarkdownExportBaseName(source.baseName)
+  const fileName = getExportDocumentName(source)
 
   if (format === 'markdown') {
     return await saveTextExport(
       await getValue(source.markdown),
-      `${fileName}.md`,
+      fileName,
       'md',
       'text/markdown',
       'Markdown Files',
@@ -667,7 +780,7 @@ export async function exportMarkdownSource(
   if (format === 'html') {
     return await saveTextExport(
       await buildMarkdownExportDocument(source),
-      `${fileName}.html`,
+      fileName,
       'html',
       'text/html',
       'HTML Files',
@@ -681,7 +794,7 @@ export async function exportMarkdownSource(
 
     return await saveTextExport(
       JSON.stringify(jsonContent, null, 2),
-      `${fileName}.json`,
+      fileName,
       'json',
       'application/json',
       'JSON Files',

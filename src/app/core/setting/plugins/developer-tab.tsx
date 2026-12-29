@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import { Code2, Download, FileCode2, FolderOpen, Terminal, Trash2, TriangleAlert } from 'lucide-react'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -40,7 +40,8 @@ import {
 import { Spinner } from '@/components/ui/spinner'
 import { usePluginStore } from '@/stores/plugins'
 import useSettingStore from '@/stores/setting'
-import { formatPluginDate, getInstalledPluginText } from './plugin-display'
+import { mainCapabilities, hostApiVersion } from '@/lib/plugins/capabilities'
+import { permissionOrder, formatPluginDate, getInstalledPluginText } from './plugin-display'
 
 function isAbsolutePath(value: string): boolean {
   return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
@@ -66,21 +67,22 @@ export function DeveloperTab({ onImported }: { onImported?: (pluginId: string) =
     () => [...new Set(logs.map((entry) => entry.pluginId))].sort(),
     [logs],
   )
-  useEffect(() => {
-    if (filter !== '@all' && !logPluginIds.includes(filter)) setFilter('@all')
-  }, [filter, logPluginIds])
+  if (filter !== '@all' && !logPluginIds.includes(filter)) setFilter('@all')
 
   const filteredLogs = filter === '@all' ? logs : logs.filter((entry) => entry.pluginId === filter)
   const importing = operationPluginId === '@development-import'
 
-  async function exportDiagnostics() {
+  async function exportDiagnostics(snapshot = false) {
     setError(null)
     try {
       const { save } = await import('@tauri-apps/plugin-dialog')
       const { writeTextFile } = await import('@tauri-apps/plugin-fs')
-      const path = await save({ defaultPath: 'notegen-plugin-diagnostics.json', filters: [{ name: 'JSON', extensions: ['json'] }] })
+      const path = await save({ defaultPath: snapshot ? 'notegen-host.json' : 'notegen-plugin-diagnostics.json', filters: [{ name: 'JSON', extensions: ['json'] }] })
       if (!path) return
-      await writeTextFile(path, JSON.stringify({
+      await writeTextFile(path, JSON.stringify(snapshot ? {
+        schemaVersion: 1, platform: 'desktop', apiVersion: hostApiVersion,
+        appVersion: useSettingStore.getState().version, capabilities: mainCapabilities, permissions: permissionOrder,
+      } : {
         appVersion: useSettingStore.getState().version,
         createdAt: new Date().toISOString(),
         plugins: installed.filter(plugin => filter === '@all' || plugin.manifest.id === filter).map(plugin => ({
@@ -240,6 +242,9 @@ export function DeveloperTab({ onImported }: { onImported?: (pluginId: string) =
                 </SelectGroup>
               </SelectContent>
             </Select>
+            <Button variant="outline" onClick={() => void exportDiagnostics(true)}>
+              <Download data-icon="inline-start" />{t('actions.exportCapabilities')}
+            </Button>
             <Button variant="outline" size="default" onClick={() => void exportDiagnostics()}>
               <Download data-icon="inline-start" />{t('actions.exportDiagnostics')}
             </Button>

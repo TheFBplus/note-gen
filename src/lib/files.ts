@@ -1,4 +1,4 @@
-import { readDir, BaseDirectory, DirEntry } from "@tauri-apps/plugin-fs";
+import { readDir, stat, BaseDirectory, DirEntry } from "@tauri-apps/plugin-fs";
 import { getFilePathOptions, getWorkspacePath } from "./workspace";
 import { join } from "@tauri-apps/api/path";
 
@@ -82,7 +82,11 @@ export async function collectMarkdownFiles(folderPath: string): Promise<Array<{p
  * 获取工作区中所有Markdown文件（平铺所有文件夹）
  * @param includeMetadata 是否包含文件元数据（如修改时间），默认 false
  */
-export async function getAllMarkdownFiles(includeMetadata: boolean = false): Promise<MarkdownFile[]> {
+export async function getAllMarkdownFiles(
+  includeMetadata: boolean = false,
+  skipSymlinks = false,
+  options?: { signal: AbortSignal; hiddenFolder?: string; onReadError: () => void },
+): Promise<MarkdownFile[]> {
   const workspace = await getWorkspacePath();
 
 
@@ -90,6 +94,7 @@ export async function getAllMarkdownFiles(includeMetadata: boolean = false): Pro
 
   // 递归处理目录的辅助函数
   async function processDirectory(dirPath: string, useCustomPath: boolean, relativePath: string = "", depth: number = 0): Promise<void> {
+    if (options?.signal.aborted) return
     let entries: DirEntry[];
 
     try {
@@ -100,8 +105,10 @@ export async function getAllMarkdownFiles(includeMetadata: boolean = false): Pro
       }
 
       for (const entry of entries) {
+        if (options?.signal.aborted) return
         // 跳过隐藏文件和文件夹
-        if (entry.name === '.DS_Store' || entry.name.startsWith('.')) {
+        if (entry.name.startsWith('.') || (skipSymlinks && entry.isSymlink)
+          || (entry.isDirectory && entry.name === options?.hiddenFolder)) {
           continue;
         }
 
@@ -111,7 +118,7 @@ export async function getAllMarkdownFiles(includeMetadata: boolean = false): Pro
           // 递归处理子目录
           const childPath = await join(dirPath, entry.name);
           await processDirectory(childPath, useCustomPath, currentRelativePath, depth + 1);
-        } else if (entry.name.endsWith('.md')) {
+        } else if (entry.name.endsWith('.md') || (options && entry.name.toLowerCase().endsWith('.md'))) {
           // 添加Markdown文件
           const fullPath = useCustomPath
             ? await join(dirPath, entry.name)
@@ -126,12 +133,9 @@ export async function getAllMarkdownFiles(includeMetadata: boolean = false): Pro
           // 如果需要元数据，获取文件完整元数据
           if (includeMetadata) {
             try {
-              const { stat } = await import('@tauri-apps/plugin-fs');
-              // 使用 getFilePathOptions 获取正确的路径（兼容自定义工作区和默认工作区）
-              const pathOptions = await getFilePathOptions(currentRelativePath);
-              const metadata = pathOptions.baseDir
-                ? await stat(pathOptions.path, { baseDir: pathOptions.baseDir })
-                : await stat(pathOptions.path);
+              const metadata = useCustomPath
+                ? await stat(fullPath)
+                : await stat(`article/${currentRelativePath}`, { baseDir: BaseDirectory.AppData });
 
               // 存储 modifiedAt 用于兼容
               fileInfo.modifiedAt = metadata.mtime ?? undefined;
@@ -153,6 +157,8 @@ export async function getAllMarkdownFiles(includeMetadata: boolean = false): Pro
         }
       }
     } catch (error) {
+      if (options?.signal.aborted) return
+      options?.onReadError()
       console.error(`目录处理失败`, {
         dirPath,
         error: String(error),

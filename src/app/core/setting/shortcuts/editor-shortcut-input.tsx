@@ -1,5 +1,6 @@
 'use client'
 
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { RotateCcw, TrashIcon } from 'lucide-react'
 import { useTranslations } from 'next-intl'
@@ -52,6 +53,20 @@ export function EditorShortcutInput({ id }: EditorShortcutInputProps) {
     return shortcuts.find((item) => item.id === id)
   }, [id, shortcuts])
 
+  const recordingKey = 'editor:' + id
+  useEffect(() => {
+    const stop = () => {
+      const state = useShortcutStore.getState()
+      if (state.recordingShortcut === recordingKey) state.setRecordingShortcut(null)
+    }
+    const blur = () => inputRef.current?.blur()
+    window.addEventListener('blur', blur)
+    return () => {
+      window.removeEventListener('blur', blur)
+      stop()
+    }
+  }, [recordingKey])
+
   const value = isRecording ? draftValue : shortcut?.value ?? ''
   const keyGroup = formatShortcutForDisplay(value)
   const editorConflict = getShortcutConflict(shortcuts, id, rejectedValue)
@@ -61,12 +76,12 @@ export function EditorShortcutInput({ id }: EditorShortcutInputProps) {
   ))
   const rejected = Boolean(editorConflict || globalConflict)
 
-  useEffect(() => {
+  if (useInputsChanged([isRecording, shortcut?.value], true)) {
     if (!isRecording) {
       setDraftValue(shortcut?.value ?? '')
       setRejectedValue('')
     }
-  }, [isRecording, shortcut?.value])
+  }
 
   async function commitShortcut(valueToCommit: string) {
     const normalizedValue = normalizeShortcut(valueToCommit)
@@ -87,13 +102,13 @@ export function EditorShortcutInput({ id }: EditorShortcutInputProps) {
   }
 
   async function handleKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
-    if (!isRecording) {
-      return
-    }
+    if (!isRecording || event.nativeEvent.isComposing || event.keyCode === 229) return
+    if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) return
 
     event.preventDefault()
     event.stopPropagation()
 
+    if (event.repeat) return
     const nextValue = shortcutFromKeyboardEvent(event.nativeEvent)
     if (!nextValue) {
       return
@@ -104,11 +119,14 @@ export function EditorShortcutInput({ id }: EditorShortcutInputProps) {
   }
 
   function handleFocus() {
+    useShortcutStore.getState().setRecordingShortcut(recordingKey)
     setIsRecording(true)
     setDraftValue(shortcut?.value ?? '')
   }
 
   function handleBlur() {
+    const state = useShortcutStore.getState()
+    if (state.recordingShortcut === recordingKey) state.setRecordingShortcut(null)
     setIsRecording(false)
   }
 

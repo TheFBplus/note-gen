@@ -11,7 +11,7 @@ import { NoteSidebar } from "./mark"
 import { FileActions } from "./file/file-actions"
 import { MarkActions } from "./mark/mark-actions"
 import { useLocale, useTranslations } from "next-intl"
-import { isBuiltInLeftSidebarTab, useSidebarStore } from "@/stores/sidebar"
+import { useSidebarStore } from "@/stores/sidebar"
 import { ExpandableTabs } from "@/components/ui/expandable-tabs"
 import { cn } from "@/lib/utils"
 import { motion } from "framer-motion"
@@ -21,11 +21,17 @@ import { getPluginIcon } from '@/components/plugins/plugin-icon'
 import { PluginViewSurface, PluginViewToolbar } from '@/components/plugins/plugin-view-surface'
 import { isPluginEnabledInWorkspace } from '@/lib/plugins/internal-types'
 import { usePluginStore } from '@/stores/plugins'
-import { resolvePluginViewTitle } from '@/app/core/setting/plugins/plugin-display'
+import { resolvePluginTabLabels } from '@/app/core/setting/plugins/plugin-display'
 import useSettingStore, { useSettingsHydrationStore } from '@/stores/setting'
 import { useEditorOutlineStore } from '@/stores/editor-outline'
-import { Outline } from './editor/markdown/outline'
+import dynamic from 'next/dynamic'
+import { Spinner } from '@/components/ui/spinner'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
+
+const Outline = dynamic(
+  () => import('./editor/markdown/outline').then(module => module.Outline),
+  { ssr: false, loading: () => <Spinner className="m-auto text-muted-foreground" /> },
+)
 
 const SIDEBAR_TABS = [
   { title: "files", icon: Files },
@@ -51,7 +57,11 @@ export function LeftSidebar() {
     const enabled = isPluginEnabledInWorkspace(plugin, state)
     return enabled ? (plugin.manifest.contributes.views ?? [])
       .filter((view) => view.location === 'left-sidebar' && isPluginDisplayVisible(displaySettings, plugin.manifest.id, view.location))
-      .map((view) => ({ title: resolvePluginViewTitle(plugin, view, locale, state?.settings), icon: getPluginIcon(view.icon), id: `${plugin.manifest.id}:${view.id}` })) : []
+      .map((view) => ({
+        ...resolvePluginTabLabels(plugin, view, locale, state?.settings),
+        icon: getPluginIcon(view.icon),
+        id: `${plugin.manifest.id}:${view.id}`,
+      })) : []
   })
   const allTabs = [
     ...SIDEBAR_TABS.map((tab) => ({ ...tab, id: tab.title, title: t(`navigation.${tab.title === 'notes' ? 'record' : tab.title}`) })),
@@ -82,7 +92,7 @@ export function LeftSidebar() {
   const showOutline = leftSidebarTab === 'outline' && outlinePlacement === 'sidebar'
 
   return (
-    <div className="w-full h-full flex flex-col">
+    <div className="w-full h-full flex flex-col dark:bg-sidebar dark:[--background:var(--sidebar-background)]">
       <Tabs value={leftSidebarTab} className="h-full w-full gap-0 overflow-hidden">
         <div className="flex h-12 w-full shrink-0 items-center justify-between border-b px-2">
           <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
@@ -101,6 +111,7 @@ export function LeftSidebar() {
           <div className={cn("grid shrink-0", (activePluginTab || leftSidebarTab === 'outline') && "hidden")}>
             <motion.div
               initial={false}
+              inert={leftSidebarTab !== "files"}
               animate={leftSidebarTab === "files"
                 ? { opacity: 1, x: 0 }
                 : { opacity: 0, x: -10 }}
@@ -114,6 +125,7 @@ export function LeftSidebar() {
             </motion.div>
             <motion.div
               initial={false}
+              inert={leftSidebarTab !== "notes"}
               animate={leftSidebarTab === "notes"
                 ? { opacity: 1, x: 0 }
                 : { opacity: 0, x: 10 }}
@@ -127,6 +139,7 @@ export function LeftSidebar() {
             </motion.div>
             <motion.div
               initial={false}
+              inert={leftSidebarTab !== "canvases"}
               animate={leftSidebarTab === "canvases"
                 ? { opacity: 1, x: 0 }
                 : { opacity: 0, x: 10 }}
@@ -166,7 +179,7 @@ export function LeftSidebar() {
           </TabsContent>
         ) : null}
         <div className={cn('flex min-h-0 flex-1 flex-col', showOutline && 'hidden')}>
-        <SidebarSearch activeTab={isBuiltInLeftSidebarTab(leftSidebarTab) && leftSidebarTab !== 'outline' ? leftSidebarTab : 'files'}>
+        <SidebarSearch>
           <div className="relative min-h-0 flex-1">
             <TabsContent
               forceMount

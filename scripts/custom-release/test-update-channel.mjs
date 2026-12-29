@@ -191,7 +191,7 @@ try {
     define: { 'process.env.NEXT_PUBLIC_NOTEGEN_CUSTOM_BUILD': '"0"' } })
   const normal = await import(pathToFileURL(normalFile).href)
   assert.equal(normal.ANDROID_DOWNLOAD_URL, 'https://notegen.top/download')
-  assert.equal(normal.IOS_TESTFLIGHT_URL, 'https://testflight.apple.com/join/8KjFRTCq')
+  assert.equal(normal.IOS_TESTFLIGHT_URL, undefined)
   console.log('Custom updates: channel isolation, native targets, ignore/restore, Android, 404/errors, offline version display, system/manual proxy routing, proxy changes, download failures, install ordering and version validation passed.')
 } finally {
   delete globalThis.__customTest

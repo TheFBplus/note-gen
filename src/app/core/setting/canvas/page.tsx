@@ -1,6 +1,8 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useIsNarrowViewport } from '@/hooks/use-mobile'
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
+import { useState } from 'react'
 import {
   ArrowDownNarrowWide,
   Grid3X3,
@@ -46,6 +48,7 @@ const viewModeOptions: CanvasManagerViewMode[] = ['grid', 'list']
 const sortModeOptions: CanvasManagerSortMode[] = ['updated', 'created', 'name']
 
 export default function CanvasSettingPage({ mobile = false }: { mobile?: boolean }) {
+  const narrow = useIsNarrowViewport()
   const t = useTranslations('settings.canvas')
   const {
     canvasGridVisible,
@@ -72,8 +75,12 @@ export default function CanvasSettingPage({ mobile = false }: { mobile?: boolean
   const [gridGapDraft, setGridGapDraft] = useState(canvasGridGap)
   const [zoomDraft, setZoomDraft] = useState(canvasDefaultZoom)
 
-  useEffect(() => setGridGapDraft(canvasGridGap), [canvasGridGap])
-  useEffect(() => setZoomDraft(canvasDefaultZoom), [canvasDefaultZoom])
+  if (useInputsChanged([canvasGridGap])) {
+    setGridGapDraft(canvasGridGap)
+  }
+  if (useInputsChanged([canvasDefaultZoom])) {
+    setZoomDraft(canvasDefaultZoom)
+  }
 
   const selectedGridStyle: GridStyleOption = canvasGridVisible
     ? canvasGridStyle
@@ -96,9 +103,9 @@ export default function CanvasSettingPage({ mobile = false }: { mobile?: boolean
       id="canvas"
       icon={<Palette />}
       title={t('title')}
-      desc={t('desc')}
+      desc={mobile ? undefined : t('desc')}
     >
-      <SettingSection title={t('display.title')} desc={t('display.desc')}>
+      <SettingSection title={t('display.title')} desc={mobile ? undefined : t('display.desc')}>
         <ItemGroup>
           <Item variant="outline">
             <ItemMedia variant="icon">
@@ -134,22 +141,24 @@ export default function CanvasSettingPage({ mobile = false }: { mobile?: boolean
             </ItemActions>
           </Item>
 
-          <Item variant="outline">
-            <ItemMedia variant="icon">
-              <Map />
-            </ItemMedia>
-            <ItemContent>
-              <ItemTitle>{t('display.minimap.title')}</ItemTitle>
-              <ItemDescription>{t('display.minimap.desc')}</ItemDescription>
-            </ItemContent>
-            <ItemActions className="mobile-setting-inline-action">
-              <Switch
-                checked={canvasMinimapVisible}
-                aria-label={t('display.minimap.title')}
-                onCheckedChange={(checked) => void setCanvasMinimapVisible(checked)}
-              />
-            </ItemActions>
-          </Item>
+          {(!mobile || !narrow) && (
+            <Item variant="outline">
+              <ItemMedia variant="icon">
+                <Map />
+              </ItemMedia>
+              <ItemContent>
+                <ItemTitle>{t('display.minimap.title')}</ItemTitle>
+                <ItemDescription>{t('display.minimap.desc')}</ItemDescription>
+              </ItemContent>
+              <ItemActions className="mobile-setting-inline-action">
+                <Switch
+                  checked={canvasMinimapVisible}
+                  aria-label={t('display.minimap.title')}
+                  onCheckedChange={(checked) => void setCanvasMinimapVisible(checked)}
+                />
+              </ItemActions>
+            </Item>
+          )}
 
           <Item variant="outline">
             <ItemMedia variant="icon">
@@ -236,7 +245,7 @@ export default function CanvasSettingPage({ mobile = false }: { mobile?: boolean
         </ItemGroup>
       </SettingSection>
 
-      <SettingSection title={t('interaction.title')} desc={t('interaction.desc')}>
+      <SettingSection title={t('interaction.title')} desc={mobile ? undefined : t('interaction.desc')}>
         <ItemGroup>
           {!mobile ? <Item variant="outline">
             <ItemMedia variant="icon">
@@ -304,7 +313,7 @@ export default function CanvasSettingPage({ mobile = false }: { mobile?: boolean
         </ItemGroup>
       </SettingSection>
 
-      <SettingSection title={t('manager.title')} desc={t('manager.desc')}>
+      <SettingSection title={t('manager.title')} desc={mobile ? undefined : t('manager.desc')}>
         <ItemGroup>
           {!mobile ? <Item variant="outline">
             <ItemMedia variant="icon">

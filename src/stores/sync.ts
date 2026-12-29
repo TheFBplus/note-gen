@@ -6,6 +6,7 @@ import type { SyncPlatform } from '@/types/sync'
 import { create } from 'zustand'
 
 interface SyncState {
+  connectionDrafts: Partial<Record<SyncPlatform, symbol>>
   providerChecks: Partial<Record<SyncPlatform, 'checking' | 'settled'>>
   setProviderChecking: (platform: SyncPlatform) => void
   setProviderCheckSettled: (platform: SyncPlatform) => void
@@ -65,9 +66,13 @@ interface SyncState {
   selfHostedConnected: boolean
   setSelfHostedConnected: (connected: boolean) => void
   selfHostedServiceAvailable: boolean | null
-  setSelfHostedServiceAvailable: (available: boolean) => void
+  selfHostedServiceIssue: 'instance-changed' | 'protocol-mismatch' | 'unreachable' | null
+  setSelfHostedServiceAvailable: (available: boolean, issue?: Exclude<SyncState['selfHostedServiceIssue'], null>) => void
   selfHostedRuntimeReady: boolean
   setSelfHostedRuntimeReady: (ready: boolean) => void
+  selfHostedSyncRunning: boolean
+  selfHostedRealtimeFallback: boolean
+  setSelfHostedRealtimeFallback: (fallback: boolean) => void
 
   webdavFileEtags: Record<string, string>
   setWebDAVFileEtags: (etags: Record<string, string>) => void
@@ -76,6 +81,7 @@ interface SyncState {
 }
 
 const useSyncStore = create<SyncState>((set) => ({
+  connectionDrafts: {},
   providerChecks: {},
   setProviderChecking: (platform) => {
     set(state => ({ providerChecks: { ...state.providerChecks, [platform]: 'checking' } }))
@@ -193,18 +199,23 @@ const useSyncStore = create<SyncState>((set) => ({
   selfHostedConnected: false,
   setSelfHostedConnected: (connected) => {
     set(state => ({ selfHostedConnected: connected,
-      ...(!connected ? { selfHostedServiceAvailable: null } : {}),
+      ...(!connected ? { selfHostedServiceAvailable: null, selfHostedServiceIssue: null } : {}),
       providerChecks: { ...state.providerChecks, selfHosted: 'settled' } }))
   },
   selfHostedServiceAvailable: null,
-  setSelfHostedServiceAvailable: available => {
+  selfHostedServiceIssue: null,
+  setSelfHostedServiceAvailable: (available, issue) => {
     set(state => ({ selfHostedServiceAvailable: available,
+      selfHostedServiceIssue: available ? null : issue ?? state.selfHostedServiceIssue ?? 'unreachable',
       providerChecks: { ...state.providerChecks, selfHosted: 'settled' } }))
   },
   selfHostedRuntimeReady: false,
   setSelfHostedRuntimeReady: (ready) => {
     set({ selfHostedRuntimeReady: ready })
   },
+  selfHostedSyncRunning: false,
+  selfHostedRealtimeFallback: false,
+  setSelfHostedRealtimeFallback: selfHostedRealtimeFallback => set({ selfHostedRealtimeFallback }),
 
   webdavFileEtags: {},
   setWebDAVFileEtags: (etags) => {

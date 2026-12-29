@@ -11,15 +11,15 @@ If there is no `.codegraph/`, skip CodeGraph. Do not initialize or refresh an in
 
 # NoteGen 开发与 AI 交接说明
 
-更新于 2026-11-03。新对话先读本文件及 [HTML Embed 模块说明](src/extensions/html-embed/README.md)，再检查实际 Git 状态；不要仅凭交接文字假定功能已经发布或平台已验收。
+更新于 2026-12-29。新对话先读本文件及 [HTML Embed 模块说明](src/extensions/html-embed/README.md)，再检查实际 Git 状态；不要仅凭交接文字假定功能已经发布或平台已验收。
 
 ## 仓库与工作方式
 
-- 项目是 NoteGen：本地 Markdown 笔记、信息记录、AI 辅助整理，前端 Next.js 15 / React 19 / TypeScript，桌面与手机基于 Tauri 2。
+- 项目是 NoteGen：本地 Markdown 笔记、信息记录、AI 辅助整理，前端 Next.js 16 / React 19 / TypeScript，桌面与手机基于 Tauri 2。
 - fork：<https://github.com/TheFBplus/note-gen>，远端 `origin`。
 - 上游：<https://github.com/codexu/note-gen>，远端 `upstream`。
 - 本机目录：`/Volumes/Projects/Projects/Typescript/note-gen`；其他机器应以实际仓库根目录为准。这与 Unity TitanGame 无关。
-- 当前功能分支：`codex/html-embed`，开发基线已合并至上游 `dev` 的 `5dd1eae8`（NoteGen 0.39.2，含发布后的 dev 改动）。提交、推送及领先/落后情况以实际 Git 为准。
+- 当前功能分支：`codex/html-embed`，开发基线已合并至上游 `dev` 的 `f91758b8`（NoteGen 0.43.0，含发布后的代码块折叠修复）。提交、推送及领先/落后情况以实际 Git 为准。
 - `dev` 用于同步上游；功能分支保存扩展。升级时先更新 `dev`，再合并到功能分支，解决冲突并验证。不要用覆盖目录、强制重置或强制推送替代正常合并。
 - 开工必查 `git status --short --branch`、`git branch -vv`、`git remote -v`，保留现有改动。用户已授权本次实现的提交与推送，不代表未来可以自动提交、推送、合并或发布。
 - `AGENTS.md` 已作为项目交接文件纳入版本控制；更新关键设计、实现和验证结果时同步维护。不要写入凭据或完整个人设置。
@@ -89,7 +89,7 @@ v2 文件引用（围栏正文为空）：
 | `src/extensions/html-embed/remark.ts` | 只读视图及 HTML/PDF 的文件引用降级 |
 | `src/app/core/main/editor/markdown/tiptap-editor.tsx` | 注册扩展、提供笔记路径/来源上下文、手机插入动作 |
 | `src/app/core/main/editor/markdown/markdown-tokenizers.ts` | 主线程及后台 lexer 的相同 tokenizer 注册顺序 |
-| `src/app/core/main/editor/markdown/markdown-lexer-protocol.ts` | worker 缓存协议版本，目前为 5 |
+| `src/app/core/main/editor/markdown/markdown-lexer-protocol.ts` | worker 缓存协议版本，目前为 11 |
 | `src/app/core/main/editor/markdown/slash-command/` | 插入菜单及翻译接入 |
 | `src/app/core/main/editor/markdown/mobile-writing-toolbar.tsx` | 手机触屏插入入口 |
 | `src/components/markdown/streamdown-renderer.tsx` | 注册惰性的文件引用 remark 插件 |
@@ -100,7 +100,7 @@ v2 文件引用（围栏正文为空）：
 ### 必须保留的实现约束
 
 - Markdown 是持久化来源。主编辑器通过 `getMarkdown()` 保存，不能只修改可视化 DOM。
-- 项目使用 Tiptap 3（锁文件为 3.19.0），不能直接套用依赖 Tiptap 2 的 iframe 插件。
+- 项目使用 Tiptap 3（锁文件为 3.35.3），不能直接套用依赖 Tiptap 2 的 iframe 插件。
 - Tiptap 的 options getter 每次生成对象，更新时 extension 代理也可能变化。Node View 必须固定初始选项引用，不能以这些对象身份变化触发文件重读；已有 React 回归测试覆盖首次高度更新。
 - 新增 tokenizer 必须兼顾主线程、后台 lexer 及注册顺序，并在协议变化时提升 worker 版本。
 - 现有插件沙箱可参考，但不能将插件权限桥暴露给正文。现有代码块渲染协议仅 SVG/PNG，不应为此改成任意活动 HTML。
@@ -108,7 +108,7 @@ v2 文件引用（围栏正文为空）：
 
 ## 开发与验证命令
 
-本机验证环境为 Node 22.16.0、pnpm 10.33.0、Rust 1.88.0。仓库 `rust-toolchain.toml` 固定 1.88.0。本机已安装的 `stable` 恰好是 1.88.0，可用 `RUSTUP_TOOLCHAIN=stable` 避免重复下载；其他机器先检查版本，不要修改仓库工具链约定来绕过环境问题。
+本机验证环境为 Node 22.16.0、pnpm 10.33.0、Rust 1.100.1。仓库 `rust-toolchain.toml` 固定 1.100.1；本机已安装该工具链。旧 stable/1.88 不再适用于当前依赖，不要用 RUSTUP_TOOLCHAIN=stable 绕过仓库工具链。
 
 ```bash
 COREPACK_ENABLE_AUTO_PIN=0 pnpm install --frozen-lockfile
@@ -117,8 +117,8 @@ node --experimental-strip-types scripts/round-trip-fixture.mjs
 COREPACK_ENABLE_AUTO_PIN=0 pnpm exec tsc --noEmit --incremental false
 COREPACK_ENABLE_AUTO_PIN=0 pnpm exec eslint src/extensions/html-embed scripts/html-embed-*.ts scripts/html-embed-*.tsx
 COREPACK_ENABLE_AUTO_PIN=0 pnpm build
-COREPACK_ENABLE_AUTO_PIN=0 RUSTUP_TOOLCHAIN=stable pnpm tauri dev
-COREPACK_ENABLE_AUTO_PIN=0 RUSTUP_TOOLCHAIN=stable pnpm tauri build --debug --bundles app --no-sign
+COREPACK_ENABLE_AUTO_PIN=0 pnpm tauri dev
+COREPACK_ENABLE_AUTO_PIN=0 pnpm tauri build --debug --bundles app --no-sign
 ```
 
 - `COREPACK_ENABLE_AUTO_PIN=0` 防止 Corepack 自动给 `package.json` 添加无关版本字段。
@@ -227,3 +227,16 @@ GitHub 环境规则必须实际配置；`check-environment` 会提前核验 TheF
 回归覆盖旧路径六包加 .idsig 的七文件拒绝、新组装忽略辅助文件且逐字节保留产物、缺失签名和非空目的目录拒绝；28 项控制面 + 7 项桌面渠道 + 13 项服务器发布/恢复 + 7 项提醒与 actionlint 通过。本轮未运行无关前端构建，未启动云端构建、未发布安装包或修改服务器清单。旧运行及其重试固定旧工作流，修复后需新建手动运行，server_only_release 留空；本次未成功创建 Release，不能用已有 Release 恢复模式代替构建。
 
 2026-11-04 服务器发布超时修复：run 41758458084 的三平台编译、签名和 Release 0.39.2-custom.11 均成功，上传约 44 分钟触发旧任务 45 分钟上限。发布任务现上限 330 分钟，上传步骤 315 分钟、脚本期限 300 分钟，增加保活与无缓冲进度；隐藏暂存目录按版本保留，续传前逐字节核对前缀，最终仍完整 HTTPS 摘要校验后原子切换清单。确认无活动发布后，已清理该次遗留空锁并保留约 37 MB 暂存数据；未切换清单或启动新构建。恢复应手动填写 server_only_release=custom-dev-ub9620287bd84-s4bd39a1ce7e9，不重新签名或覆盖已有 Release。
+
+## 2026-12-29 上游 0.43.0 合并与兼容适配
+
+先将未提交 Todo 子任务改动（含原有 packageManager 字段）保存到 b62d4d27，在独立 worktree 的 codex/upstream-dev-043-integration 正常合并 upstream/dev f91758b8；不覆盖目录、不强制重置或推送。完成后将验证通过的合并快进到 codex/html-embed，dev 仅快进同步上游。本轮不启动云端构建或安装更新。
+
+- 保留上游 Next.js 16 / ClientProviders、移动记录工作区、Wiki 引用、Markdown 解析及新菜单逻辑。扩展翻译和定制更新阻挡层移到 ClientProviders 的 NextIntlProvider 内；官方根布局保持原样。
+- HtmlEmbed 与 WikiCitations 同时注册，主线程与 worker 使用相同 tokenizer 顺序；协议升至 11，拒绝旧定制 5 和上游 10 缓存。跟进新版 SchemaMarkdown 的 parseEditorMarkdown 和 MarkdownTaskList；组合测试必须断言实际 tokenizer 名称/顺序一致，避免只验证回退解析。
+- NodeView 按输入变化重置本地读取/就绪状态以兼容新版 React lint；继续固定 options 引用，保留不重读、手动重载和过期异步取消约束。HTML/PDF 导出仍惰性处理源码和文件引用，上游预览不可导航来源的行为保持。
+- 子任务规范化/双语进度独立到 src/extensions/todo-subtasks。主解析器返回子任务；桌面/手机共用 TodoRecordDetails、useRecordDetailSave 的字段级补丁与最新记录写回；旧 TodoEditDialog 也使用同一保存器，避免陈旧快照覆盖外部子任务。保留原始子任务 JSON 和未知字段，不从规范化后的展示值重建整个 Todo。插件 records 原有展开写回不丢子任务，已有真实 API 边界测试。
+- 修复 Marked 18 的代码块末尾空行兼容：完整围栏从 raw 提取正文，避免每次保存多出空行。12 项代码块往返无丢失、无重复保存漂移，诊断脚本现在遇到回归返回失败。
+- 新增 scripts/todo-subtasks-fixture.mjs / cases.tsx，模拟原生数据库边界并执行真实解析、共享保存 hook、插件 records API 和两种语言进度。GitHub 手动构建的 validate 中增加该回归，不增加自动触发条件，不改变签名/审批/服务器发布策略。
+
+本轮验证：冻结依赖安装、TypeScript、相关 ESLint、HTML Embed 全量普通/DOM/React/worker/组合 schema/导出回归、12 项代码块往返、Todo 子任务真实保存/插件边界回归、61 项云端控制面/渠道/服务器/提醒测试、定制更新原生边界模拟、两个定制工作流 actionlint、定制模式前端生产构建和 Rust 1.100.1 的 cargo check --locked 通过。没有启动云端构建、签名发布或替换已安装应用；Windows/Android/iOS 真机和跨版本安装仍未验收。

@@ -3,7 +3,7 @@ import type { WebSearchResponse } from '@/lib/web-search/types'
 import type { AgentTool } from '../types'
 
 const SEARCH_PROVIDERS: WebSearchResponse['provider'][] = [
-  'native', 'zhipu', 'tavily', 'brave', 'exa', 'bing', 'duckduckgo', 'sogou', 'so', 'baidu',
+  'native', 'zhipu', 'tavily', 'brave', 'exa', 'keenable', 'bing', 'duckduckgo', 'sogou', 'so', 'baidu',
 ]
 
 const searchWebTool: AgentTool = {
@@ -48,7 +48,7 @@ const searchWebTool: AgentTool = {
         )
       : []
     try {
-      const result = await searchWeb(query, context.signal, { excludeProviders })
+      const result = await searchWeb(query, context.signal, { excludeProviders, aiConfig: context.aiConfig })
       const providers = [...new Set(result.providers?.length ? result.providers : [result.provider])]
       return {
         ok: true,

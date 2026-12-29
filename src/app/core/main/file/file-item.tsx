@@ -1,43 +1,45 @@
+import { useRenameFocus } from './use-rename-focus'
+import { useInputsChanged } from '@/hooks/use-inputs-changed'
 import { useEditorReadingStore } from '@/stores/editor-reading'
 import { PluginFileIcon } from '@/components/plugins/plugin-file-icon'
 import { isMobileDevice } from '@/lib/check'
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger, ContextMenuShortcut, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger } from "@/components/ui/enhanced-context-menu";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/kbd";
-import useArticleStore, { DirTree } from "@/stores/article";
-import { BaseDirectory, exists, rename, writeTextFile } from "@tauri-apps/plugin-fs";
-import { moveSelfHostedWorkspacePath } from '@/lib/self-hosted-sync/files'
-import { withWorkspacePathMove } from '@/lib/sync/workspace-path-moves'
+import useArticleStore, { beginDeferredFileActivation, isDeferredFileActivationCurrent, DirTree } from "@/stores/article";
+import { exists, writeTextFile } from "@tauri-apps/plugin-fs";
+import { renameEntry } from './file-moves'
+import { useFileDialogs } from './file-targets'
 import { Copy, Download, ExternalLink, File, FileCode, FileJson, FileLock, FileText, FileUp, FolderOpen, ImageIcon, LoaderCircle, Trash2 } from "lucide-react"
-import { useEffect, useRef, useState, useCallback } from "react";
-import { platform } from '@tauri-apps/plugin-os';
-import { cloneDeep } from "lodash-es";
+import { useMemo, useEffect, useRef, useState, useCallback } from "react";
+import { useDesktopPlatform } from '@/hooks/use-desktop-platform'
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
-import { computedParentPath, getCurrentFolder } from "@/lib/path";
+import { computedParentPath } from "@/lib/path";
 import { toast } from "@/hooks/use-toast";
 import { useTranslations } from "next-intl";
 import useClipboardStore from "@/stores/clipboard";
 import { appDataDir, join } from '@tauri-apps/api/path';
 import { generateUniqueFilename } from "@/lib/default-filename";
 import { MobileActionMenu, MobileMenuItem, MobileSeparator } from "./mobile-action-menu";
-import { useIsMobile } from "@/hooks/use-mobile";
+import { useIsMobileApp } from "@/hooks/use-mobile";
 import useSettingStore from "@/stores/setting";
 import { VectorKnowledgeMenu } from "./vector-knowledge-menu";
 import { isSkillsFolder } from "@/lib/skills/utils";
-import { exportMarkdownFile, type MarkdownExportFormat } from "../editor/markdown/markdown-export";
+import type { MarkdownExportFormat } from "../editor/markdown/markdown-export";
 import { setFileManagerDragData } from "./file-dnd";
 import { debugSyncPath } from "@/lib/sync/remote-file";
 import { BatchSelectionContextMenu } from "./batch-selection-context-menu";
+import { CopyPathMenu } from "./copy-path-menu";
 import { getTopLevelSelectionEntries, toFileSelectionEntry, type FileSelectionEntry } from "./file-selection";
 import { pasteIntoFolder } from "./folder-item/paste-into-folder";
-import { downloadRemoteLibraryFile, uploadLocalLibraryFile } from "@/lib/sync/remote-library";
+import { useManualFileUpload } from "./use-manual-file-upload";
+import { downloadRemoteLibraryFile } from "@/lib/sync/remote-library";
 import { useShallow } from 'zustand/react/shallow';
 import { FileTreeRenameProgress, FileTreeRow, type FileTreeItemProps } from "./file-tree-row";
 import { Badge } from '@/components/ui/badge'
 import { getFileTreeSyncStatus, getSyncConfiguration, validateFileTreeName, type FileTreeSyncStatus } from "./file-tree-action-policy";
 import { useSettingsDialogStore } from "@/stores/settings-dialog";
 import { FileTreeDecorations, type FileTreeRagStatus } from "./file-tree-decorations";
-import { rewriteWorkspaceMarkdownMediaPaths } from '@/lib/markdown-media-path'
 import {
   prepareActiveEditorDeactivationDurably,
   prepareActiveEditorPathMutationDurably,
@@ -46,8 +48,7 @@ import { canOpenInEditorWindow, openEditorWindow } from '@/lib/editor-windows'
 import { useFileDeletion } from './use-file-deletion'
 import useFileDeletionStore, { isFileDeletionPending } from '@/stores/file-deletion'
 import { PluginFileMenuItems } from '@/components/plugins/plugin-file-menu-items'
-
-type Platform = 'macos' | 'windows' | 'linux' | 'unknown'
+import { isBM25CacheFile } from '@/config/sync-exclusions'
 
 function shouldAutoSyncOnInitialRead(options?: { isNewFile?: boolean }) {
   return options?.isNewFile !== true
@@ -74,13 +75,6 @@ function buildFileRenamePlan({
   } as const
 }
 
-function showPdfExportStartToast() {
-  toast({
-    title: '正在准备 PDF',
-    description: '请在系统打印窗口中选择“另存为 PDF”。',
-  })
-}
-
 export function FileItem({
   item,
   focusSidebar,
@@ -104,20 +98,17 @@ export function FileItem({
   const [isRenaming, setIsRenaming] = useState(false)
   const renameInProgressRef = useRef(false)
   const renameCancelledRef = useRef(false)
-  const [, setIsComposing] = useState(false)
-  const inputRef = useRef<HTMLInputElement>(null)
+  const [isComposing, setIsComposing] = useState(false)
   const {
     activeFilePath,
     setActiveFilePath,
-    fileTree,
-    setFileTree,
+    finishNewEntry,
     loadFileTree,
     vectorIndexedFiles,
     showKnowledgeBaseStatus,
     checkFileVectorIndexed,
     cleanTabsByDeletedFile,
     cleanTabsByDeletedFolder,
-    syncOpenTabsForPathChange,
     setSelectedFilePaths,
     setEntryLoading,
     setEntrySyncError,
@@ -126,15 +117,13 @@ export function FileItem({
   } = useArticleStore(useShallow((state) => ({
     activeFilePath: state.activeFilePath,
     setActiveFilePath: state.setActiveFilePath,
-    fileTree: state.fileTree,
-    setFileTree: state.setFileTree,
+    finishNewEntry: state.finishNewEntry,
     loadFileTree: state.loadFileTree,
     vectorIndexedFiles: state.vectorIndexedFiles,
     showKnowledgeBaseStatus: state.showKnowledgeBaseStatus,
     checkFileVectorIndexed: state.checkFileVectorIndexed,
     cleanTabsByDeletedFile: state.cleanTabsByDeletedFile,
     cleanTabsByDeletedFolder: state.cleanTabsByDeletedFolder,
-    syncOpenTabsForPathChange: state.syncOpenTabsForPathChange,
     setSelectedFilePaths: state.setSelectedFilePaths,
     setEntryLoading: state.setEntryLoading,
     setEntrySyncError: state.setEntrySyncError,
@@ -142,13 +131,15 @@ export function FileItem({
     pendingFileTreeRenames: state.pendingFileTreeRenames,
   })))
   const { setClipboardItem, clipboardItem, clipboardItems, clipboardOperation } = useClipboardStore()
-  const { fileManagerTextSize, workspacePath } = useSettingStore()
+  const { fileManagerTextSize, workspacePath, primaryBackupMethod } = useSettingStore()
+  const supportsManualUpload = primaryBackupMethod !== 'selfHosted' && !isBM25CacheFile(item.name)
   const deleteEntries = useFileDeletion()
   const pendingDeletionPaths = useFileDeletionStore(state => state.pendingPaths)
   const t = useTranslations('article.file')
+  const uploadFile = useManualFileUpload()
   const tCommon = useTranslations('common')
   const tTabs = useTranslations('tabContext')
-  const isMobile = useIsMobile()
+  const isMobile = useIsMobileApp()
   const [exportingFormat, setExportingFormat] = useState<MarkdownExportFormat | null>(null)
   const [isUploading, setIsUploading] = useState(false)
 
@@ -158,7 +149,8 @@ export function FileItem({
     return parts.some(part => isSkillsFolder(part))
   }
 
-  const path = computedParentPath(item)
+  const path = useMemo(() => computedParentPath(item), [item])
+  const generating = useArticleStore(state => state.aiGeneratingFilePath === path)
   const pendingRenameTarget = Object.entries(pendingFileTreeRenames)
     .find(([source, target]) => source === path || target === path)?.[1]
   const renamePending = isRenaming || Boolean(pendingRenameTarget)
@@ -167,7 +159,8 @@ export function FileItem({
 
   const readingWorkspacePath = useSettingStore(state => state.workspacePath)
   const tReading = useTranslations('editor.readingMode')
-  const canSetReadOnly = /\.(md|txt|markdown|py|js|ts|jsx|tsx|css|scss|less|html|xml|json|yaml|yml|sh|bash|java|c|cpp|h|go|rs|sql|rb|php|vue|svelte|astro|toml|ini|conf|cfg|gitignore|env|example|template)$/i.test(item.name)
+  const controls = useTranslations('editor.controls')
+  const canSetReadOnly = !generating && /\.(md|txt|markdown|py|js|ts|jsx|tsx|css|scss|less|html|xml|json|yaml|yml|sh|bash|java|c|cpp|h|go|rs|sql|rb|php|vue|svelte|astro|toml|ini|conf|cfg|gitignore|env|example|template)$/i.test(item.name)
   const setFileReadOnly = (value: boolean): boolean => {
     if (!useEditorReadingStore.getState().setReadOnly(readingWorkspacePath, path, value)) {
       toast({ title: tReading('busy'), variant: 'destructive' })
@@ -212,7 +205,7 @@ export function FileItem({
     isFolder: false,
     kind: 'file' as const,
   }
-  const canOpenInNewWindow = item.isLocale && item.name !== '' && canOpenInEditorWindow(standaloneTab)
+  const canOpenInNewWindow = !generating && item.isLocale && item.name !== '' && canOpenInEditorWindow(standaloneTab)
 
   const ragStatus: FileTreeRagStatus | undefined = showKnowledgeBaseStatus && !isInSkillsFolder(path)
     ? { status: item.vectorCalcStatus === 'calculating' ? 'calculating' : hasVector ? 'indexed' : 'idle' }
@@ -234,10 +227,6 @@ export function FileItem({
     return <File className={`${iconSize} shrink-0`} />
   }
 
-  const folderPath = path.includes('/') ? path.split('/').slice(0, -1).join('/') : ''
-  // 不需要 cloneDeep，因为 getCurrentFolder 只读取数据不修改
-  const currentFolder = getCurrentFolder(folderPath, fileTree)
-
   // 优化的输入处理，支持输入法
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     setName(e.target.value)
@@ -255,17 +244,20 @@ export function FileItem({
     setName(e.currentTarget.value)
   }, [])
 
-  async function handleSelectFile(readOnly = false) {
+  async function handleSelectFile(readOnly = false, keep = false) {
     if (operationPending || item.loading) return
     // 让文件管理器获得焦点，以便响应快捷键
     focusSidebar?.()
     const currentPath = computedParentPath(item)
 
     if (!item.isLocale) {
+      const intent = beginDeferredFileActivation()
       setEntryLoading(currentPath, true)
       try {
         await downloadRemoteLibraryFile(currentPath)
+        if (useSettingStore.getState().workspacePath !== workspacePath) return
         markFileLocal(currentPath)
+        if (!isDeferredFileActivationCurrent(intent)) return
       } catch (error) {
         toast({
           title: t('cloudLibrary.operationFailed'),
@@ -280,19 +272,17 @@ export function FileItem({
 
     if (canSetReadOnly && !setFileReadOnly(readOnly)) return
 
-    if (item.name.match(/\.(jpg|jpeg|png|gif|bmp|webp|svg)$/i)) {
-      // 图片文件：设置 activeFilePath，让 EditorLayout 显示图片编辑器
-      setActiveFilePath(currentPath)
-    } else if (item.name.match(/\.(md|txt|markdown|py|js|ts|jsx|tsx|css|scss|less|html|xml|json|yaml|yml|sh|bash|java|c|cpp|h|go|rs|sql|rb|php|vue|svelte|astro|toml|ini|conf|cfg|gitignore|env|example|template)$/i)) {
-      // Markdown/文本文件：设置 activeFilePath
-      setActiveFilePath(currentPath)
-
-      // 检查是否是远程文件
-      // 读取内容的逻辑移到 EditorLayout 中处理，避免重复渲染
-    } else {
-      // 其他文件类型：设置 activeFilePath，让 EditorLayout 显示 UnsupportedFile 组件
-      setActiveFilePath(currentPath)
+    const state = useArticleStore.getState()
+    const tab = state.openTabs.find(tab => tab.id === state.activeTabId && tab.path === currentPath)
+    if (!isMobile && state.activeFilePath === currentPath && tab) {
+      if (keep && tab.preview) await state.setTabDisposition(tab.id, 'regular')
+      return
     }
+    const activation = setActiveFilePath(currentPath, true, isMobile ? undefined : {
+      tabOpenMode: keep || readOnly ? 'regular' : 'preview', createIfMissing: false,
+    })
+    if (!isMobile && useArticleStore.getState().activeFilePath === currentPath) setSelectedFilePaths([currentPath])
+    await activation
   }
 
   function handleFileClick(e: React.MouseEvent<HTMLDivElement, MouseEvent>) {
@@ -301,7 +291,7 @@ export function FileItem({
       return
     }
 
-    void handleSelectFile()
+    void handleSelectFile(false, e.detail > 1)
   }
 
   function handleFileContextMenu(e: React.MouseEvent<HTMLDivElement, MouseEvent>) {
@@ -326,28 +316,14 @@ export function FileItem({
     await deleteEntries([toFileSelectionEntry(item)])
   }
 
-  async function handleStartRename() {
-    if (operationPending) return
-    // 延迟执行，确保上下文菜单完全关闭
-    setTimeout(() => {
+  const { inputRef, requestRename: handleStartRename, onOpenChange, onCloseAutoFocus } =
+    useRenameFocus(isEditing, false, () => {
+      if (operationPending) return
       renameCancelledRef.current = false
+      setName(item.name)
       setIsEditing(true)
       setRenameError(null)
-      setTimeout(() => {
-        const input = inputRef.current
-        if (input) {
-          input.focus()
-          // 只选中文件名，不包含扩展名
-          const lastDotIndex = item.name.lastIndexOf('.')
-          if (lastDotIndex > 0) {
-            input.setSelectionRange(0, lastDotIndex)
-          } else {
-            input.select()
-          }
-        }
-      }, 100)
-    }, 300)
-  }
+    })
 
   async function handleRename() {
     if (renameInProgressRef.current || renameCancelledRef.current || pendingRenameTarget) return
@@ -369,8 +345,6 @@ export function FileItem({
     const { getFilePathOptions, getWorkspacePath } = await import('@/lib/workspace')
     const workspace = await getWorkspacePath()
     const originalName = item.name
-    const nextTree = cloneDeep(fileTree)
-    const nextFolder = getCurrentFolder(folderPath, nextTree)
     
     let finalName = name
     
@@ -414,25 +388,9 @@ export function FileItem({
         return
       }
       
-      // 更新缓存树中的名称
-      if (operation === 'create' && nextFolder && nextFolder.children) {
-        const fileIndex = nextFolder?.children?.findIndex(file => file.name === originalName)
-        if (fileIndex !== undefined && fileIndex !== -1) {
-          nextFolder.children[fileIndex].name = displayName
-          nextFolder.children[fileIndex].isEditing = false
-        }
-      } else if (operation === 'create') {
-        const fileIndex = nextTree.findIndex(file => file.name === originalName)
-        if (fileIndex !== -1 && fileIndex !== undefined) {
-          nextTree[fileIndex].name = displayName
-          nextTree[fileIndex].isEditing = false
-        }
-      }
       // 确定是重命名现有文件还是创建新文件
       if (operation === 'rename') {
         // 重命名现有文件
-        // 获取源路径和目标路径
-        const oldPathOptions = await getFilePathOptions(path)
         const newPathOptions = await getFilePathOptions(targetRelativePath)
         const targetExists = workspace.isCustom
           ? await exists(newPathOptions.path)
@@ -443,133 +401,28 @@ export function FileItem({
           return
         }
         
-        // 根据工作区类型执行重命名操作
-        const renameOperationId = useArticleStore.getState().beginFileTreeRename(path, targetRelativePath)
-        if (!renameOperationId) {
-          setRenameError(tCommon('loading'))
-          return
-        }
-        try {
-          await withWorkspacePathMove(path, targetRelativePath, async () => {
-            if (await moveSelfHostedWorkspacePath(path, targetRelativePath)) {
-              // Rust journal already completed the atomic move.
-            } else if (workspace.isCustom) {
-              await rename(oldPathOptions.path, newPathOptions.path)
-            } else {
-              await rename(oldPathOptions.path, newPathOptions.path, {
-                newPathBaseDir: BaseDirectory.AppData,
-                oldPathBaseDir: BaseDirectory.AppData
-              })
-            }
-            await syncOpenTabsForPathChange(path, targetRelativePath, false)
-            try {
-              await rewriteWorkspaceMarkdownMediaPaths([{
-                sourcePath: path,
-                targetPath: targetRelativePath,
-              }])
-            } catch (error) {
-              if (await moveSelfHostedWorkspacePath(targetRelativePath, path)) {
-                // Rust journal already completed the rollback.
-              } else if (workspace.isCustom) {
-                await rename(newPathOptions.path, oldPathOptions.path)
-              } else {
-                await rename(newPathOptions.path, oldPathOptions.path, {
-                  newPathBaseDir: BaseDirectory.AppData,
-                  oldPathBaseDir: BaseDirectory.AppData,
-                })
-              }
-              await syncOpenTabsForPathChange(targetRelativePath, path, false)
-              throw error
-            }
-            useArticleStore.getState().completeFileTreeRename(path, targetRelativePath, renameOperationId)
-            setIsEditing(false)
-          })
-          const { renameVectorDocumentsByFilename } = await import('@/db/vector')
-          await renameVectorDocumentsByFilename(path, targetRelativePath)
-        } catch (error) {
-          setRenameError(error instanceof Error ? error.message : String(error))
-          setTimeout(() => inputRef.current?.focus(), 0)
-          return
-        } finally {
-          useArticleStore.getState().finishFileTreeRename(path, targetRelativePath, renameOperationId)
-        }
+        await renameEntry(path, targetRelativePath)
+        setIsEditing(false)
       } else {
-        // 创建新文件
         const pathOptions = await getFilePathOptions(targetRelativePath)
-        
-        // 检查文件是否已存在
-        let isExists = false
-        if (workspace.isCustom) {
-          isExists = await exists(pathOptions.path)
-        } else {
-          isExists = await exists(pathOptions.path, { baseDir: pathOptions.baseDir })
-        }
-        
-        if (isExists) {
+        const options = workspace.isCustom ? undefined : { baseDir: pathOptions.baseDir }
+        if (await exists(pathOptions.path, options)) {
           setRenameError(t('error.fileExists'))
-          setTimeout(() => inputRef.current?.focus(), 0)
           return
-        } else {
-          // 创建新文件
-          if (workspace.isCustom) {
-            await writeTextFile(pathOptions.path, '')
-          } else {
-            await writeTextFile(pathOptions.path, '', { baseDir: pathOptions.baseDir })
-          }
         }
-      }
-      if (operation === 'create') setFileTree(nextTree)
-      
-      // 构建新文件的完整路径用于激活文件
-      let newPath = targetRelativePath
-      // 判断 newPath 是否以 / 开头
-      if (newPath.startsWith('/')) {
-        newPath = newPath.slice(1)
-      }
-      if (operation === 'create') {
+
+        if (useSettingStore.getState().workspacePath !== workspacePath) return
+        await writeTextFile(pathOptions.path, '', { ...options, createNew: true })
+        if (useSettingStore.getState().workspacePath !== workspacePath) return
+        finishNewEntry(item, displayName)
         await setActiveFilePath(
-          newPath,
+          targetRelativePath,
           shouldAutoSyncOnInitialRead({ isNewFile: true }),
           { deactivationAlreadyPrepared: true },
         )
       }
-    } else {
-      // 处理取消创建或无变更的情况
-      if (originalName === '') {
-        // 只有当原文件名为空（新建文件）时才删除列表项
-        if (currentFolder && currentFolder.children) {
-          const index = currentFolder?.children?.findIndex(item => item.name === '')
-          if (index !== undefined && index !== -1 && currentFolder?.children) {
-            currentFolder?.children?.splice(index, 1)
-          }
-          setFileTree(fileTree)
-        } else {
-          // 根目录文件：需要克隆 fileTree 来更新
-          const cacheTree = cloneDeep(fileTree)
-          const index = cacheTree.findIndex(item => item.name === '')
-          if (index !== -1) {
-            cacheTree.splice(index, 1)
-          }
-          setFileTree(cacheTree)
-        }
-      } else {
-        // 对于重命名现有文件，如果没有输入新名称，则保持原状态
-        if (currentFolder && currentFolder.children) {
-          const fileIndex = currentFolder?.children?.findIndex(file => file.name === item.name)
-          if (fileIndex !== undefined && fileIndex !== -1) {
-            currentFolder.children[fileIndex].isEditing = false
-          }
-          setFileTree(fileTree)
-        } else {
-          // 根目录文件：需要克隆 fileTree 来更新
-          const cacheTree = cloneDeep(fileTree)
-          const fileIndex = cacheTree.findIndex(file => file.name === item.name)
-          if (fileIndex !== -1 && fileIndex !== undefined) {
-            cacheTree[fileIndex].isEditing = false
-          }
-          setFileTree(cacheTree)
-        }
-      }
+    } else if (originalName === '') {
+      finishNewEntry(item)
     }
 
     setIsEditing(false)
@@ -592,7 +445,7 @@ export function FileItem({
   }
 
   function handleDragStart(ev: React.DragEvent<HTMLElement>) {
-    if (operationPending) {
+    if (operationPending || !item.isLocale || item.loading || (isSelected && selectionEntries.some(entry => !entry.isLocale))) {
       ev.preventDefault()
       return
     }
@@ -648,19 +501,12 @@ export function FileItem({
     if (isFileDeletionPending(path, workspacePath)) return
     try {
       setExportingFormat(format)
-      const exported = await exportMarkdownFile(
-        format,
-        path,
-        { onPdfRenderStart: showPdfExportStartToast },
-      )
-
-      if (exported) {
-        toast({ title: format === 'pdf' ? '已打开 PDF 打印窗口' : '导出成功' })
-      }
+      const { exportMarkdownFile, withExportFeedback } = await import("../editor/markdown/markdown-export")
+      await withExportFeedback(controls, options => exportMarkdownFile(format, path, options))
     } catch (error) {
       console.error(`Export selected file failed: ${path}`, error)
       toast({
-        title: '导出失败',
+        title: controls('exportError'),
         description: error instanceof Error ? error.message : String(error),
         variant: 'destructive',
       })
@@ -670,7 +516,7 @@ export function FileItem({
   }
 
   async function handleUploadFile() {
-    if (operationPending || item.loading || isUploading || !item.isLocale || item.name === '') return
+    if (!supportsManualUpload || operationPending || item.loading || isUploading || !item.isLocale || item.name === '') return
     const sync = await getSyncConfiguration()
     if (!sync.configured) {
       toast({
@@ -685,14 +531,18 @@ export function FileItem({
 
     setIsUploading(true)
     setEntryLoading(path, true)
-    setEntrySyncError(path)
     const progressToast = toast({
       title: t('context.uploadFileProgress'),
       description: item.name,
       duration: Infinity,
     })
     try {
-      const sha = await uploadLocalLibraryFile(path)
+      const sha = await uploadFile(path)
+      if (sha === null) {
+        progressToast.dismiss()
+        return
+      }
+      setEntrySyncError(path)
       useArticleStore.getState().markFileRemote(path, sha)
       progressToast.update({
         title: t('context.uploadFileSuccess'),
@@ -713,34 +563,25 @@ export function FileItem({
     }
   }
 
-  async function handleEditEnd() {
+  function handleEditEnd() {
     if (renameInProgressRef.current || pendingRenameTarget) return
     renameCancelledRef.current = true
-    if (currentFolder && currentFolder.children) {
-      const index = currentFolder?.children?.findIndex(item => item.name === '')
-      if (index !== undefined && index !== -1 && currentFolder?.children) {
-        currentFolder?.children?.splice(index, 1)
-      }
-      setFileTree(fileTree)
-    } else {
-      // 根目录文件：需要克隆 fileTree 来更新
-      const cacheTree = cloneDeep(fileTree)
-      const index = cacheTree.findIndex(item => item.name === '')
-      if (index !== -1) {
-        cacheTree.splice(index, 1)
-      }
-      setFileTree(cacheTree)
-    }
+    setIsComposing(false)
+    setName(item.name)
+    setRenameError(null)
+    focusSidebar?.()
+    finishNewEntry(item)
     setIsEditing(false)
   }
 
+  if (useInputsChanged([item.isEditing, item.name]) && item.isEditing) {
+    setIsEditing(true)
+    setName(item.name)
+  }
+
   useEffect(() => {
-    if (item.isEditing) {
-      renameCancelledRef.current = false
-      setIsEditing(true)
-      setName(item.name)
-      setTimeout(() => inputRef.current?.focus(), 300);
-    }
+    if (!item.isEditing) return
+    renameCancelledRef.current = false
   }, [item.isEditing, item.name])
 
   // 监听文件管理器统一快捷键触发的自定义事件
@@ -779,22 +620,7 @@ export function FileItem({
   }, [path, handleStartRename, handleDeleteFile, handlePasteFile])
 
   // 获取当前平台（用于显示快捷键）
-  const [currentPlatform, setCurrentPlatform] = useState<Platform>('unknown')
-
-  useEffect(() => {
-    try {
-      const p = platform()
-      if (p === 'macos') {
-        setCurrentPlatform('macos')
-      } else if (p === 'windows') {
-        setCurrentPlatform('windows')
-      } else if (p === 'linux') {
-        setCurrentPlatform('linux')
-      }
-    } catch {
-      setCurrentPlatform('unknown')
-    }
-  }, [])
+  const currentPlatform = useDesktopPlatform()
 
   // 快捷键显示文本
   const modKey = currentPlatform === 'macos' ? '⌘' : 'Ctrl'
@@ -802,14 +628,15 @@ export function FileItem({
   const renameKey = currentPlatform === 'macos' ? '↩' : 'F2'
   return (
     <>
-      <ContextMenu>
+      <ContextMenu onOpenChange={onOpenChange}>
         <ContextMenuTrigger asChild>
           <FileTreeRow
             path={path}
             kind="file"
             level={level}
-            active={path === activeFilePath}
+            activePath={activeFilePath}
             selected={isSelected}
+            selectionCount={selectionEntries.length}
             aria-busy={operationPending}
             className={renamePending ? 'pointer-events-none' : undefined}
             treeItemProps={treeItemProps}
@@ -847,15 +674,15 @@ export function FileItem({
                   onCompositionEnd={handleCompositionEnd}
                   onClick={(event) => event.stopPropagation()}
                   onKeyDown={(e) => {
-                    // 阻止删除快捷键冒泡到全局快捷键处理器
+                    if (isComposing || e.nativeEvent.isComposing || e.keyCode === 229) return
                     if (e.key === 'Backspace' || e.key === 'Delete') {
                       e.stopPropagation()
                     }
-                    if (e.code === 'Enter' && !e.nativeEvent.isComposing) {
+                    if (e.key === 'Enter') {
                       e.preventDefault()
                       e.stopPropagation()
                       handleRename()
-                    } else if (e.code === 'Escape') {
+                    } else if (e.key === 'Escape') {
                       e.preventDefault()
                       e.stopPropagation()
                       handleEditEnd()
@@ -874,7 +701,7 @@ export function FileItem({
                 className={`${!item.isLocale || isCut ? 'opacity-50' : ''} flex min-w-0 flex-1 select-none items-center justify-between gap-1 overflow-hidden dark:hover:text-white`}>
                 <div
                   data-file-manager-drag-handle
-                  draggable
+                  draggable={!isMobile && item.isLocale && !item.loading}
                   onDragStart={handleDragStart}
                   className="relative flex min-w-0 flex-1 cursor-default select-none items-center gap-1 overflow-hidden"
                 >
@@ -910,14 +737,18 @@ export function FileItem({
                       {t('context.paste')}
                     </MobileMenuItem>
                     <MobileSeparator />
-                    <MobileMenuItem disabled={isUploading || !item.isLocale || item.name === ''} onClick={() => void handleUploadFile()}>
-                      {t('context.uploadFile')}
-                    </MobileMenuItem>
-                    <MobileSeparator />
+                    {supportsManualUpload && (
+                      <>
+                        <MobileMenuItem disabled={isUploading || !item.isLocale || item.name === ''} onClick={() => void handleUploadFile()}>
+                          {t('context.uploadFile')}
+                        </MobileMenuItem>
+                        <MobileSeparator />
+                      </>
+                    )}
                     <MobileMenuItem disabled={!item.isLocale} onClick={handleStartRename}>
                       {t('context.rename')}
                     </MobileMenuItem>
-                    <MobileMenuItem disabled={operationPending || item.loading || item.name === ''} className="text-destructive" onClick={handleDeleteFile}>
+                    <MobileMenuItem disabled={operationPending || item.loading || item.name === ''} variant="destructive" onClick={handleDeleteFile}>
                       {t('context.delete')}
                     </MobileMenuItem>
                   </MobileActionMenu>
@@ -928,7 +759,7 @@ export function FileItem({
                 className={`${!item.isLocale || isCut ? 'opacity-50' : ''} flex min-w-0 flex-1 select-none items-center justify-between gap-1 overflow-hidden dark:hover:text-white`}>
                 <div
                   data-file-manager-drag-handle
-                  draggable
+                  draggable={!isMobile && item.isLocale && !item.loading}
                   onDragStart={handleDragStart}
                   className="relative flex min-w-0 flex-1 cursor-default select-none items-center gap-1 overflow-hidden"
                 >
@@ -964,14 +795,18 @@ export function FileItem({
                       {t('context.paste')}
                     </MobileMenuItem>
                     <MobileSeparator />
-                    <MobileMenuItem disabled={isUploading || !item.isLocale || item.name === ''} onClick={() => void handleUploadFile()}>
-                      {t('context.uploadFile')}
-                    </MobileMenuItem>
-                    <MobileSeparator />
+                    {supportsManualUpload && (
+                      <>
+                        <MobileMenuItem disabled={isUploading || !item.isLocale || item.name === ''} onClick={() => void handleUploadFile()}>
+                          {t('context.uploadFile')}
+                        </MobileMenuItem>
+                        <MobileSeparator />
+                      </>
+                    )}
                     <MobileMenuItem disabled={!item.isLocale} onClick={handleStartRename}>
                       {t('context.rename')}
                     </MobileMenuItem>
-                    <MobileMenuItem disabled={operationPending || item.loading || item.name === ''} className="text-destructive" onClick={handleDeleteFile}>
+                    <MobileMenuItem disabled={operationPending || item.loading || item.name === ''} variant="destructive" onClick={handleDeleteFile}>
                       {t('context.delete')}
                     </MobileMenuItem>
                   </MobileActionMenu>
@@ -980,7 +815,7 @@ export function FileItem({
             }
           </FileTreeRow>
         </ContextMenuTrigger>
-        <ContextMenuContent
+        <ContextMenuContent onCloseAutoFocus={onCloseAutoFocus}
           onClickCapture={event => {
             if (!operationPending) return
             event.preventDefault()
@@ -1065,18 +900,22 @@ export function FileItem({
                 </ContextMenuSubContent>
               </ContextMenuSub>
               <ContextMenuSeparator />
-              <ContextMenuItem
-                inset
-                disabled={isUploading || !item.isLocale || item.name === ''}
-                onClick={() => void handleUploadFile()}
-                menuType="file"
-              >
-                {isUploading
-                  ? <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />
-                  : <FileUp className="mr-2 h-4 w-4" />}
-                {t('context.uploadFile')}
-              </ContextMenuItem>
-              <ContextMenuSeparator />
+              {supportsManualUpload && (
+                <>
+                  <ContextMenuItem
+                    inset
+                    disabled={isUploading || !item.isLocale || item.name === ''}
+                    onClick={() => void handleUploadFile()}
+                    menuType="file"
+                  >
+                    {isUploading
+                      ? <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />
+                      : <FileUp className="mr-2 h-4 w-4" />}
+                    {t('context.uploadFile')}
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                </>
+              )}
               <VectorKnowledgeMenu
                 item={item}
                 hasVector={hasVector}
@@ -1104,6 +943,11 @@ export function FileItem({
                   <Kbd>{modKey}V</Kbd>
                 </ContextMenuShortcut>
               </ContextMenuItem>
+              <ContextMenuItem inset disabled={!item.isLocale || operationPending || item.loading || item.isSymlink}
+                onSelect={() => useFileDialogs.setState({ move: [path] })}>
+                {t('operations.moveTo')}
+              </ContextMenuItem>
+              <CopyPathMenu path={path} disabled={!item.isLocale || operationPending || !item.name} />
               <ContextMenuSeparator />
               <ContextMenuItem disabled={!item.isLocale} inset onClick={handleStartRename} menuType="file">
                 <File className="mr-2 h-4 w-4" />
@@ -1112,7 +956,7 @@ export function FileItem({
                   <Kbd>{renameKey}</Kbd>
                 </ContextMenuShortcut>
               </ContextMenuItem>
-              <ContextMenuItem disabled={operationPending || item.loading || item.name === ''} inset className="text-destructive" onClick={handleDeleteFile} menuType="file">
+              <ContextMenuItem disabled={operationPending || item.loading || item.name === ''} inset variant="destructive" onClick={handleDeleteFile} menuType="file">
                 <Trash2 className="mr-2 h-4 w-4" />
                 {t('context.delete')}
                 <ContextMenuShortcut menuType="file">

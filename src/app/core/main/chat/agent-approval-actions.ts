@@ -2,8 +2,9 @@ import { agentDebugLog } from "@/lib/agent/debug-log"
 import type { ConfirmationRecord } from "@/lib/agent/types"
 import useChatStore from "@/stores/chat"
 import useSettingStore from "@/stores/setting"
+import emitter from "@/lib/emitter"
 
-export type AgentApprovalScope = "once" | "conversation"
+export type AgentApprovalScope = NonNullable<ConfirmationRecord["scope"]>
 
 function getActionableConfirmation(expectedId?: string) {
   const latestState = useChatStore.getState()
@@ -27,7 +28,9 @@ export function confirmPendingAgentAction(scope: AgentApprovalScope = "once", ex
 
   const effectiveScope = scope === "conversation" && pendingConfirmation.canApproveForSession
     ? "conversation"
-    : "once"
+    : scope === "skill-task" && pendingConfirmation.canApproveSkillTask && pendingConfirmation.toolName === "skill_exec_command"
+      ? "skill-task"
+      : "once"
   const confirmationRecord: ConfirmationRecord = {
     id: pendingConfirmation.id,
     runId: pendingConfirmation.runId,
@@ -55,6 +58,8 @@ export function confirmPendingAgentAction(scope: AgentApprovalScope = "once", ex
 
   agentDebugLog("approval_user_confirmed", confirmationRecord)
 
+  emitter.emit("editor-agent-diff-clear")
+
   latestState.setAgentState({
     pendingConfirmation: undefined,
     confirmationHistory: [...latestState.agentState.confirmationHistory, confirmationRecord],
@@ -81,6 +86,8 @@ export function cancelPendingAgentAction(expectedId?: string) {
   }
 
   agentDebugLog("approval_user_cancelled", confirmationRecord)
+
+  emitter.emit("editor-agent-diff-clear")
 
   latestState.setAgentState({
     pendingConfirmation: undefined,
