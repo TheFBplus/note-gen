@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils"
 import useMarkStore from "@/stores/mark"
 import useSettingStore from "@/stores/setting"
 import { getMarkTypeListBadgeClasses } from "./mark-type-meta"
-import { parseTodoMarkContent } from "./mark-list-item-content"
+import { parseTodoMarkContent, TodoSubtask } from "./mark-list-item-content"
 import { TodoEditTrigger } from "./todo-edit-button"
 import { Priority } from "./todo-form"
 
@@ -20,6 +20,7 @@ interface TodoData {
   description: string
   completed: boolean
   priority: Priority
+  subtasks: TodoSubtask[]
 }
 
 export function TodoItemContent({ mark, interactive = true }: { mark: Mark, interactive?: boolean }) {
@@ -85,6 +86,9 @@ export function TodoItemContent({ mark, interactive = true }: { mark: Mark, inte
   }
 
   const priorityDotColor = getPriorityColor(todoData.priority)
+  const subtaskProgress = todoData.subtasks.length > 0
+    ? `${todoData.subtasks.filter(subtask => subtask.completed).length}/${todoData.subtasks.length} 个子任务已完成`
+    : ''
   const descriptionClampStyle: CSSProperties = {
     display: '-webkit-box',
     WebkitBoxOrient: 'vertical',
@@ -145,6 +149,7 @@ export function TodoItemContent({ mark, interactive = true }: { mark: Mark, inte
                     </p>
                   </div>
                 )}
+                {subtaskProgress && <p className="mt-1 text-xs text-muted-foreground">{subtaskProgress}</p>}
               </TodoEditTrigger>
             ) : (
               <div className="min-w-0 max-w-full flex-1 overflow-hidden">
@@ -168,6 +173,7 @@ export function TodoItemContent({ mark, interactive = true }: { mark: Mark, inte
                     </p>
                   </div>
                 )}
+                {subtaskProgress && <p className="mt-1 text-xs text-muted-foreground">{subtaskProgress}</p>}
               </div>
             )}
           </div>

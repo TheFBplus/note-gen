@@ -17,7 +17,7 @@ import { useState, useEffect, useCallback, useRef } from "react"
 import useMarkStore from "@/stores/mark"
 import useTagStore from "@/stores/tag"
 import { ArrowDown, ArrowUp, CheckSquare, Minus } from "lucide-react"
-import { parseTodoMarkContent } from "./mark-list-item-content"
+import { parseTodoMarkContent, TodoSubtask } from "./mark-list-item-content"
 import type { Priority } from "./todo-form"
 
 interface TodoData {
@@ -25,6 +25,7 @@ interface TodoData {
   description: string
   completed: boolean
   priority: Priority
+  subtasks: TodoSubtask[]
 }
 
 interface TodoEditDialogProps {

@@ -63,7 +63,7 @@ import useMarkStore from "@/stores/mark"
 import useTagStore from "@/stores/tag"
 import useArticleStore from "@/stores/article"
 import useSettingStore from "@/stores/setting"
-import { parseTodoMarkContent } from "./mark-list-item-content"
+import { parseTodoMarkContent, TodoSubtask } from "./mark-list-item-content"
 import type { Priority } from "./todo-form"
 import { BaseDirectory, readFile } from "@tauri-apps/plugin-fs"
 import { ImageRecognitionStage, recognizeImageWithFallback } from "@/lib/image-recognition"
@@ -196,6 +196,7 @@ interface TodoData {
   description: string
   completed: boolean
   priority: Priority
+  subtasks: TodoSubtask[]
 }
 
 function SectionBlock({

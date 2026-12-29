@@ -41,7 +41,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
-import { parseTodoMarkContent } from '@/app/core/main/mark/mark-list-item-content'
+import { parseTodoMarkContent, type TodoSubtask } from '@/app/core/main/mark/mark-list-item-content'
 import { getRecordTabPath } from '@/app/core/main/mark/mark-record-tab'
 import { getMarkTypeListBadgeClasses } from '@/app/core/main/mark/mark-type-meta'
 import type { Priority } from '@/app/core/main/mark/todo-form'
@@ -77,6 +77,7 @@ interface MarkDraft {
   todoDescription: string
   todoCompleted: boolean
   todoPriority: Priority
+  todoSubtasks: TodoSubtask[]
 }
 
 function createDraft(mark: Mark): MarkDraft {
@@ -91,6 +92,7 @@ function createDraft(mark: Mark): MarkDraft {
     todoDescription: todo.description,
     todoCompleted: todo.completed,
     todoPriority: todo.priority,
+    todoSubtasks: todo.subtasks,
   }
 }
 
@@ -220,6 +222,7 @@ export function MobileRecordDetail({ markId, isActive }: MobileRecordDetailProps
               description: nextDraft.todoDescription,
               completed: nextDraft.todoCompleted,
               priority: nextDraft.todoPriority,
+              subtasks: nextDraft.todoSubtasks,
             }),
           }
         : {

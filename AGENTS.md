@@ -152,6 +152,10 @@ HTML_EMBED_DOM_MODULE="$embed_test_dir/node_modules/jsdom/lib/api.js" node scrip
 - 如需定位用户工作区，只读取应用设置中必要的 `workspacePath` 等字段，不要输出或提交完整 `store.json`（其中可能有凭据）。不要假定其他机器存在本机演示文件。
 - 已删除所有临时验证路由、临时原生测试入口和测试 HTML。生成的 worker、构建产物、截图、应用设置、个人笔记和测试用第三方依赖均不入库。
 
+## 2026-11-25 Todo 子任务兼容
+
+独立 Todo Adapter 和 Chrome 扩展新增子任务字段，子任务保存在 Todo 内容 JSON 的 `subtasks` 数组中，旧 Todo 缺少该字段时按空数组处理。主 NoteGen 的 Todo 解析、桌面编辑、移动编辑和插件 records 写回必须保留该字段，避免编辑标题、描述或完成状态时丢失子任务。当前主应用显示子任务完成进度，子任务的新增、编辑和删除由 Chrome 扩展详情弹窗提供。
+
 
 ## 定制版云端构建（2026-10-30 配置）
 

@@ -55,7 +55,8 @@ export function ControlTodo() {
     const todoData = {
       title: formData.title.trim(),
       description: formData.description.trim(),
-      priority: formData.priority
+      priority: formData.priority,
+      subtasks: [],
     }
 
     const result = await insertMark({
