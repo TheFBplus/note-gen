@@ -99,7 +99,7 @@ Android 编译任务不接触私钥；单独签名任务只执行受控的自动
 
 ## 手动构建行为
 
-macOS 使用 `macos-15`，显式指定 `--bundles app,dmg` 保留 `.app` 供主程序与 OCR helper 的 ARM64 架构校验；仅指定 dmg 时 Tauri 会在成功生成磁盘映像后清理中间 `.app`。手动安装使用 DMG；另将 `.app` 打包为保留符号链接/权限的 `.app.tar.gz`，供应用内更新使用，不直接发布裸 `.app`。
+macOS 使用 Intel 主机 `macos-15-intel`，通过 `--target aarch64-apple-darwin` 交叉编译 Apple Silicon 包。OCR helper 已按 Rust `TARGET` 显式调用 Swift 的 `-target arm64-apple-macosx11.0`；主机架构不决定产物架构。显式指定 `--bundles app,dmg` 保留 `.app` 供主程序与 OCR helper 的 ARM64 架构校验；仅指定 dmg 时 Tauri 会在成功生成磁盘映像后清理中间 `.app`。手动安装使用 DMG；另将 `.app` 打包为保留符号链接/权限的 `.app.tar.gz`，供应用内更新使用，不直接发布裸 `.app`。
 
 - 仅通过 Actions → Custom dev packages → Run workflow 手动启动，不设定时，不监听 push、PR 或上游发布事件；失败后也不会自动定时重试。
 - 每次手动运行时主动 fetch 上游 `dev`，与最新 `codex/html-embed` 合并。
@@ -213,3 +213,5 @@ Tauri Update 原生资源保存检查时的代理，后续下载沿用它；如�
 Android 签名中间目录为 android-signed。apksigner 的默认 v4 签名可能生成 .apk.idsig，该辅助文件用于增量安装，不属于本流程的公开六文件集合。assemble 从 desktop-packages、signing、android-signed 精确收集当前版本的六个非空常规文件，再交给发布校验；不复用整个签名输出目录作为发布目录，不降低 APK 或桌面签名验证。此前失败运行重试仍使用旧配置，需新建手动运行使用修复。
 
 2026-11-04 第 11 次构建诊断：三平台编译、签名和 GitHub Release 发布已成功；SFTP 上传约 44 分钟后触发旧任务 45 分钟限制。服务器当时保留 Windows 完整包与 Mac 更新包部分内容（共约 37 MB），尚无正式 latest.json。确认无活动构建后，仅移除该次遗留空锁，并将其暂存目录保留为 `.stage-0.39.2-custom.11` 供校验续传；未发布清单。可用 `server_only_release=custom-dev-ub9620287bd84-s4bd39a1ce7e9` 恢复已发布的 0.39.2-custom.11，无需重编译或重签名。慢速与 runner 到服务器的线路有关的可能性较大，尚不能据此确定具体网络原因。
+
+2026-12-30：第 13 次运行两次尝试的 macos-15 均未取得 runner（runner_id=0、无步骤，GitHub 提示 ARM64 容量限制）。切换 macos-15-intel，仍生成 arm64 的 app/dmg/更新归档并保留主程序、OCR helper 的严格 lipo 校验，以及签名/DMG 内容核验。新增主程序 arm64 但 helper x86_64 时拒绝收集的回归。旧运行重试仍使用旧配置，应新建手动运行。当前流程每轮有独立版本号，不能混用上轮 Windows/Android 包；只补 Mac 需另行设计同来源、同版本的产物恢复模式，本轮未引入。

@@ -11,7 +11,7 @@ If there is no `.codegraph/`, skip CodeGraph. Do not initialize or refresh an in
 
 # NoteGen 开发与 AI 交接说明
 
-更新于 2026-12-29。新对话先读本文件及 [HTML Embed 模块说明](src/extensions/html-embed/README.md)，再检查实际 Git 状态；不要仅凭交接文字假定功能已经发布或平台已验收。
+更新于 2026-12-30。新对话先读本文件及 [HTML Embed 模块说明](src/extensions/html-embed/README.md)，再检查实际 Git 状态；不要仅凭交接文字假定功能已经发布或平台已验收。
 
 ## 仓库与工作方式
 
@@ -240,3 +240,9 @@ GitHub 环境规则必须实际配置；`check-environment` 会提前核验 TheF
 - 新增 scripts/todo-subtasks-fixture.mjs / cases.tsx，模拟原生数据库边界并执行真实解析、共享保存 hook、插件 records API 和两种语言进度。GitHub 手动构建的 validate 中增加该回归，不增加自动触发条件，不改变签名/审批/服务器发布策略。
 
 本轮验证：冻结依赖安装、TypeScript、相关 ESLint、HTML Embed 全量普通/DOM/React/worker/组合 schema/导出回归、12 项代码块往返、Todo 子任务真实保存/插件边界回归、61 项云端控制面/渠道/服务器/提醒测试、定制更新原生边界模拟、两个定制工作流 actionlint、定制模式前端生产构建和 Rust 1.100.1 的 cargo check --locked 通过。没有启动云端构建、签名发布或替换已安装应用；Windows/Android/iOS 真机和跨版本安装仍未验收。
+
+## 2026-12-30 Mac runner 容量问题
+
+第 13 次三平台构建两次尝试均通过合并、回归、Windows x64 和 Android ARM64，macos-15 因 ARM64 容量不足未取得 runner（runner_id=0、无步骤），签名发布跳过。本轮将定制 macOS runner 改为 macos-15-intel，仍指定 aarch64-apple-darwin、app,dmg。上游 build.rs 已按 TARGET 给 Swift OCR 指定 arm64-apple-macosx11.0，无需改 Rust；保持主程序/OCR helper 的严格 arm64 校验、ad-hoc 签名/DMG 内容核验和受保护发布。新增单独 helper 错架构拒绝回归。当前新运行仍重建三平台并使用新的同一版本号，不混用旧运行产物；旧运行 Re-run 不读取新配置。用户授权验证后提交推送并手动启动一次新的三平台构建；云端分配、交叉编译和最终产物结果需看实际运行，不因本地测试通过就宣称完成。
+
+本轮本地验证：62 项发布流程/渠道/服务器/提醒回归和两个定制工作流 actionlint 通过；未修改应用运行代码，未重复前端构建。

@@ -21,6 +21,8 @@ spec.loader.exec_module(p)
 class PipelineTests(unittest.TestCase):
     def test_macos_keeps_app_for_architecture_check_and_collects_only_dmg(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/custom-dev-build.yml').read_text()
+        self.assertIn('runner: macos-15-intel\n            target: aarch64-apple-darwin\n            platform: macos-arm64', workflow)
+        self.assertIn('--target \"$BUILD_TARGET\"', workflow)
         macos = workflow.split('target: aarch64-apple-darwin', 1)[1].split('runs-on:', 1)[0]
         bundles = re.search(r'bundle:\s*([^\n]+)', macos).group(1).split(',')
         self.assertEqual(set(bundles), {'app', 'dmg'})
@@ -59,6 +61,17 @@ class PipelineTests(unittest.TestCase):
         with patch.object(p, 'run') as command:
             command.return_value.stdout = 'x86_64\n'
             with self.assertRaisesRegex(p.PipelineError, 'Expected arm64 Mach-O'):
+                p.collect(self.args(platform='macos-arm64'))
+        self.assertEqual(list((self.root / 'packages').iterdir()), [])
+
+    def test_macos_intel_ocr_helper_is_rejected_even_with_arm64_main(self):
+        app = self.root / 'source/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/NoteGen.app'
+        app.mkdir(parents=True)
+        p.save(self.root / 'metadata.json', {'version': '0.39.1-custom.42'})
+        def architecture(*args):
+            return argparse.Namespace(stdout='x86_64\n' if args[-1].endswith('notegen-ocr-vision') else 'arm64\n')
+        with patch.object(p, 'run', side_effect=architecture):
+            with self.assertRaisesRegex(p.PipelineError, 'Expected arm64 Mach-O:.*notegen-ocr-vision'):
                 p.collect(self.args(platform='macos-arm64'))
         self.assertEqual(list((self.root / 'packages').iterdir()), [])
 
